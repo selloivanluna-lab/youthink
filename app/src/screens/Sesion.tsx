@@ -7,7 +7,9 @@ import { supabase } from '../lib/supabase';
 import { theme } from '../theme';
 import { getPlaylists, getPlaylistItemsDetailed, createPlaylist, deletePlaylist, removeFromPlaylist, Playlist, PlaylistItem } from '../lib/playlists';
 import { useNavigation, useFocusEffect } from '@react-navigation/native';
-import { obtenerItemsPlaylistYouTube, refrescarTokenYouTube } from '../lib/youtubeAuth';
+import { obtenerItemsPlaylistYouTube, refrescarTokenYouTube, crearPlaylistYouTube, eliminarItemPlaylistYouTube, verificarPermisoEscrituraYouTube, procesarColaPendienteYouTube, CACHE_YT_LISTAS_KEY } from '../lib/youtubeAuth';
+import SharePlaylistModal from '../components/SharePlaylistModal';
+import { SharePlaylistPayload } from '../lib/sharePlaylist';
 
 type UserInfo = {
   id: string;
@@ -37,11 +39,14 @@ export default function Sesion() {
   const [errorListas, setErrorListas] = useState('');
   const [ytToken, setYtToken] = useState<string | null>(null);
   const [ytTokenExpirado, setYtTokenExpirado] = useState(false);
+  const [ytSoloLectura, setYtSoloLectura] = useState(false);
   const [listasYT, setListasYT] = useState<Playlist[]>([]);
   const [cargandoYT, setCargandoYT] = useState(false);
   const [ytListaSeleccionada, setYtListaSeleccionada] = useState<Playlist | null>(null);
   const [ytItems, setYtItems] = useState<any[]>([]);
   const [cargandoYTItems, setCargandoYTItems] = useState(false);
+  const [shareTarget, setShareTarget] = useState<SharePlaylistPayload | null>(null);
+  const [crearEnYouTube, setCrearEnYouTube] = useState(true);
 
   const cargarPerfilGoogle = async (tok: string) => {
     try {
@@ -131,7 +136,8 @@ export default function Sesion() {
   const conectarYouTubeDirecto = async () => {
     try {
       const redirectUri = 'https://youthink-1.onrender.com/oauth/callback';
-      const scope = encodeURIComponent('https://www.googleapis.com/auth/youtube.readonly');
+      // Permiso completo de YouTube para leer, crear y adherir canciones en listas reales
+      const scope = encodeURIComponent('https://www.googleapis.com/auth/youtube');
       // En web: pasamos state=web para que el server redirija a yt.quepensabas.mov en vez de youthink://
       const isWeb = Platform.OS === 'web';
       const state = isWeb ? encodeURIComponent('web') : encodeURIComponent('native');
@@ -143,9 +149,10 @@ export default function Sesion() {
   };
 
   const desconectarYouTube = async () => {
-    await AsyncStorage.multiRemove(['qp_yt_access_token', 'qp_yt_refresh_token']);
+    await AsyncStorage.multiRemove(['qp_yt_access_token', 'qp_yt_refresh_token', 'qp_yt_has_write_scope']);
     setYtToken(null);
     setYtTokenExpirado(false);
+    setYtSoloLectura(false);
     setListasYT([]);
     setYtListaSeleccionada(null);
     setYtItems([]);
@@ -224,6 +231,17 @@ export default function Sesion() {
         pageToken = json.nextPageToken || '';
       } while (pageToken);
       setListasYT(allItems);
+      if (allItems.length > 0) {
+        AsyncStorage.setItem(CACHE_YT_LISTAS_KEY, JSON.stringify(allItems)).catch(() => {});
+      }
+      verificarPermisoEscrituraYouTube()
+        .then((info) => {
+          setYtSoloLectura(info.hasToken && !info.hasWriteScope);
+          if (info.hasWriteScope) {
+            procesarColaPendienteYouTube().catch(() => {});
+          }
+        })
+        .catch(() => {});
     } catch (e: any) {
       console.warn('[YT Playlists] Error:', e);
       setErrorListas(e?.message || 'Error de conexión');
@@ -236,6 +254,18 @@ export default function Sesion() {
     if (!nom) return;
     setCreandoLista(true);
     try {
+      if (ytToken && crearEnYouTube) {
+        const ytRes = await crearPlaylistYouTube(nom);
+        if (ytRes.ok && ytRes.playlist) {
+          setListasYT((prev) => [ytRes.playlist as Playlist, ...prev.filter((p) => p.id !== ytRes.playlist!.id)]);
+          setNuevaLista('');
+          setCreandoLista(false);
+          return;
+        }
+        if (ytRes.needsScopeUpgrade) {
+          setYtSoloLectura(true);
+        }
+      }
       const pl = await createPlaylist(nom);
       pl.items_count = 0;
       setPlaylists((prev) => [pl, ...prev.filter((p) => p.id !== pl.id)]);
@@ -300,7 +330,7 @@ export default function Sesion() {
   const borrarItemYT = async (videoId: string) => {
     if (!ytListaSeleccionada) return;
     const cleanId = (videoId || '').trim().replace(/^.*[?&]v=/, '').split('&')[0].split('?')[0];
-    const plId = ytListaSeleccionada.id.replace(/^yt_/, '');
+    const targetItem = ytItems.find((it) => it.id === cleanId || it.yt_id === cleanId || it.id === videoId);
 
     // 1. Eliminar inmediatamente del estado visual
     setYtItems((prev) => prev.filter((it) => it.id !== cleanId && it.yt_id !== cleanId && it.id !== videoId));
@@ -312,22 +342,10 @@ export default function Sesion() {
       )
     );
 
-    // 2. Eliminar de la caché local de YouTube y local general
+    // 2. Eliminar de YouTube real y caché local
     try {
-      const cacheKey = 'qp_cache_yt_items_' + plId;
-      const raw = await AsyncStorage.getItem(cacheKey);
-      if (raw) {
-        const parsed = JSON.parse(raw);
-        const filtrado = parsed.filter((it: any) => it.id !== cleanId && it.yt_id !== cleanId && it.id !== videoId);
-        await AsyncStorage.setItem(cacheKey, JSON.stringify(filtrado));
-      }
-      const localKey = 'qp_local_pl_items_yt_' + plId;
-      const rawLocal = await AsyncStorage.getItem(localKey);
-      if (rawLocal) {
-        const parsedL = JSON.parse(rawLocal);
-        const filtradoL = parsedL.filter((it: any) => it.id !== cleanId && it.yt_id !== cleanId && it.id !== videoId);
-        await AsyncStorage.setItem(localKey, JSON.stringify(filtradoL));
-      }
+      const res = await eliminarItemPlaylistYouTube(ytListaSeleccionada.id, cleanId || videoId, targetItem?.playlistItemId);
+      if (res.needsScopeUpgrade) setYtSoloLectura(true);
     } catch (_) {}
   };
 
@@ -370,6 +388,10 @@ export default function Sesion() {
         // Capturar provider_token (access token de Google/YouTube)
         const tok = session.provider_token;
         if (tok) {
+          AsyncStorage.setItem('qp_yt_access_token', tok).catch(() => {});
+          if (session.provider_refresh_token) {
+            AsyncStorage.setItem('qp_yt_refresh_token', session.provider_refresh_token).catch(() => {});
+          }
           setYtToken(tok);
           cargarListasYouTube(tok);
           cargarPerfilGoogle(tok);
@@ -482,8 +504,8 @@ export default function Sesion() {
         options: {
           redirectTo,
           skipBrowserRedirect: false,
-          // Pedimos acceso de lectura a YouTube para ver las listas del usuario
-          scopes: 'openid email profile https://www.googleapis.com/auth/youtube.readonly',
+          // Pedimos acceso completo de YouTube para ver, crear y modificar listas del usuario
+          scopes: 'openid email profile https://www.googleapis.com/auth/youtube',
           queryParams: { access_type: 'offline', prompt: 'consent' },
         },
       });
@@ -566,7 +588,7 @@ export default function Sesion() {
         </View>
 
         {/* Creador de nueva lista */}
-        <View style={{ flexDirection: 'row', gap: 8, marginBottom: 14 }}>
+        <View style={{ flexDirection: 'row', gap: 8, marginBottom: ytToken ? 8 : 14 }}>
           <TextInput
             style={{
               flex: 1,
@@ -605,6 +627,17 @@ export default function Sesion() {
           </Pressable>
         </View>
 
+        {ytToken ? (
+          <Pressable
+            onPress={() => setCrearEnYouTube((v) => !v)}
+            style={{ flexDirection: 'row', alignItems: 'center', gap: 8, marginBottom: 14 }}
+          >
+            <Text style={{ color: crearEnYouTube ? theme.colors.gold : theme.colors.textDim, fontSize: 12, fontWeight: '700' }}>
+              {crearEnYouTube ? '☑️ Crear directamente en mi cuenta de YouTube' : '⬜ Crear solo en YouThink (local)'}
+            </Text>
+          </Pressable>
+        ) : null}
+
         {cargandoPlaylists ? (
           <ActivityIndicator color={theme.colors.gold} style={{ marginVertical: 16 }} />
         ) : errorListas ? (
@@ -625,6 +658,13 @@ export default function Sesion() {
                           ? (itemsLista.length > 0 ? `${itemsLista.length} canciones · Tocar para cerrar` : 'Tocar para cerrar')
                           : (p.items_count !== undefined ? `${p.items_count} ${p.items_count === 1 ? 'canción' : 'canciones'} · Tocar para ver` : 'Tocar para ver canciones')}
                       </Text>
+                    </Pressable>
+                    <Pressable
+                      onPress={() => setShareTarget({ id: p.id, nombre: p.nombre, itemsCount: p.items_count, items: estaAbierta ? itemsLista as any : undefined })}
+                      style={{ padding: 6 }}
+                      hitSlop={6}
+                    >
+                      <Text style={{ color: theme.colors.gold, fontSize: 15 }}>🔗</Text>
                     </Pressable>
                     <Pressable onPress={() => borrarLista(p.id)} style={{ padding: 6 }}>
                       <Text style={{ color: theme.colors.danger, fontSize: 14 }}>🗑️</Text>
@@ -779,6 +819,23 @@ export default function Sesion() {
           )}
         </View>
 
+        {ytSoloLectura && !ytTokenExpirado && (
+          <View style={{ backgroundColor: 'rgba(212, 175, 55, 0.14)', borderWidth: 1, borderColor: theme.colors.gold, borderRadius: 8, padding: 10, marginBottom: 12, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
+            <View style={{ flex: 1, marginRight: 8 }}>
+              <Text style={{ color: theme.colors.gold, fontWeight: '700', fontSize: 13 }}>🔒 Permiso de solo lectura</Text>
+              <Text style={{ color: theme.colors.textDim, fontSize: 11, marginTop: 2 }}>
+                Re-vinculá una vez para habilitar guardar canciones en tus listas reales de YouTube.
+              </Text>
+            </View>
+            <Pressable
+              style={{ backgroundColor: theme.colors.gold, paddingVertical: 6, paddingHorizontal: 12, borderRadius: 6 }}
+              onPress={conectarYouTubeDirecto}
+            >
+              <Text style={{ color: '#111', fontWeight: '800', fontSize: 12 }}>Habilitar</Text>
+            </Pressable>
+          </View>
+        )}
+
         {ytTokenExpirado && (
           <View style={{ backgroundColor: 'rgba(212, 175, 55, 0.15)', borderWidth: 1, borderColor: theme.colors.gold, borderRadius: 8, padding: 10, marginBottom: 12, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
             <View style={{ flex: 1, marginRight: 8 }}>
@@ -817,19 +874,28 @@ export default function Sesion() {
               const abierta = ytListaSeleccionada?.id === p.id;
               return (
                 <View key={p.id} style={{ borderWidth: 1, borderColor: abierta ? theme.colors.gold : theme.colors.border, borderRadius: 10, padding: 12, backgroundColor: theme.colors.surface2 }}>
-                  <Pressable onPress={() => verItemsYT(p)}>
-                    <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
-                      <View style={{ flex: 1 }}>
-                        <Text style={{ color: theme.colors.text, fontSize: 15, fontWeight: '700' }}>🎵 {p.nombre}</Text>
-                        {p.items_count !== undefined && (
-                          <Text style={{ color: theme.colors.textDim, fontSize: 12, marginTop: 2 }}>
-                            {p.items_count} canciones · {abierta ? 'Tocar para cerrar' : 'Tocar para ver'}
-                          </Text>
-                        )}
+                  <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
+                    <Pressable style={{ flex: 1 }} onPress={() => verItemsYT(p)}>
+                      <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
+                        <View style={{ flex: 1 }}>
+                          <Text style={{ color: theme.colors.text, fontSize: 15, fontWeight: '700' }}>🎵 {p.nombre}</Text>
+                          {p.items_count !== undefined && (
+                            <Text style={{ color: theme.colors.textDim, fontSize: 12, marginTop: 2 }}>
+                              {p.items_count} canciones · {abierta ? 'Tocar para cerrar' : 'Tocar para ver'}
+                            </Text>
+                          )}
+                        </View>
+                        <Text style={{ color: theme.colors.gold, fontSize: 18, marginRight: 8 }}>{abierta ? '▲' : '▼'}</Text>
                       </View>
-                      <Text style={{ color: theme.colors.gold, fontSize: 18 }}>{abierta ? '▲' : '▼'}</Text>
-                    </View>
-                  </Pressable>
+                    </Pressable>
+                    <Pressable
+                      onPress={() => setShareTarget({ id: p.id, nombre: p.nombre, itemsCount: p.items_count })}
+                      style={{ padding: 6 }}
+                      hitSlop={6}
+                    >
+                      <Text style={{ color: theme.colors.gold, fontSize: 16 }}>🔗</Text>
+                    </Pressable>
+                  </View>
 
                   {abierta && (
                     <View style={{ marginTop: 10, borderTopWidth: 1, borderTopColor: theme.colors.border, paddingTop: 10 }}>
@@ -941,6 +1007,9 @@ export default function Sesion() {
                                 {it.channel ? <Text style={{ color: theme.colors.textDim, fontSize: 11 }} numberOfLines={1}>{it.channel}</Text> : null}
                               </View>
                               <Text style={{ color: theme.colors.gold, fontSize: 18 }}>▶</Text>
+                              <Pressable onPress={(e) => { e.stopPropagation?.(); borrarItemYT(it.id); }} style={{ padding: 4 }}>
+                                <Text style={{ color: theme.colors.textDim, fontSize: 13 }}>✕</Text>
+                              </Pressable>
                             </Pressable>
                           ))}
                         </View>
@@ -993,6 +1062,12 @@ export default function Sesion() {
         <View style={s.infoRow}><Text style={s.infoIcon}>🔄</Text><Text style={s.infoText}>Accedé desde cualquier dispositivo</Text></View>
         <View style={s.infoRow}><Text style={s.infoIcon}>⭐</Text><Text style={s.infoText}>Canciones favoritas siempre disponibles</Text></View>
       </View>
+
+      <SharePlaylistModal
+        visible={!!shareTarget}
+        playlist={shareTarget}
+        onClose={() => setShareTarget(null)}
+      />
     </ScrollView>
   );
 }

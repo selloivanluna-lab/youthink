@@ -3,7 +3,7 @@ import { StatusBar } from 'expo-status-bar';
 import { NavigationContainer, DarkTheme, useNavigationContainerRef } from '@react-navigation/native';
 import { createBottomTabNavigator } from '@react-navigation/bottom-tabs';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
-import { Platform, Text, View } from 'react-native';
+import { Platform, Linking, Text, View } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import Buscar from './src/screens/Buscar';
 import Radio from './src/screens/Radio';
@@ -36,6 +36,25 @@ export default function App() {
   const [currentTab, setCurrentTab] = useState<string>('Play');
   const navigationRef = useNavigationContainerRef();
 
+  const handleSharedUrl = (rawUrl: string) => {
+    if (!rawUrl) return;
+    try {
+      const qIdx = rawUrl.indexOf('?');
+      const hIdx = rawUrl.indexOf('#');
+      const queryPart = qIdx !== -1 ? rawUrl.slice(qIdx + 1, hIdx !== -1 && hIdx > qIdx ? hIdx : undefined) : '';
+      const hashPart = hIdx !== -1 ? rawUrl.slice(hIdx + 1) : '';
+      const params = new URLSearchParams(queryPart || hashPart);
+      const pl = params.get('pl') || params.get('list');
+      const crewPl = params.get('crew_pl');
+
+      if (crewPl && navigationRef.isReady()) {
+        (navigationRef as any).navigate('Library Crew', { openSharedCrewPl: crewPl });
+      } else if (pl && navigationRef.isReady()) {
+        (navigationRef as any).navigate('Play', { openSharedPlaylistId: pl });
+      }
+    } catch (_) {}
+  };
+
   useEffect(() => {
     if (Platform.OS === 'web' && typeof window !== 'undefined') {
       const hash = window.location.hash || '';
@@ -58,7 +77,44 @@ export default function App() {
         }
         setInitialTab('Sesión');
       }
+
+      const search = window.location.search || '';
+      if (search.includes('pl=') || search.includes('list=') || search.includes('crew_pl=')) {
+        const sp = new URLSearchParams(search);
+        const pl = sp.get('pl') || sp.get('list');
+        const crewPl = sp.get('crew_pl');
+        if (crewPl) {
+          setInitialTab('Library Crew');
+          setTimeout(() => {
+            if (navigationRef.isReady()) {
+              (navigationRef as any).navigate('Library Crew', { openSharedCrewPl: crewPl });
+              window.history.replaceState(null, '', window.location.pathname);
+            }
+          }, 450);
+        } else if (pl) {
+          setInitialTab('Play');
+          setTimeout(() => {
+            if (navigationRef.isReady()) {
+              (navigationRef as any).navigate('Play', { openSharedPlaylistId: pl });
+              window.history.replaceState(null, '', window.location.pathname);
+            }
+          }, 450);
+        }
+      }
     }
+
+    Linking.getInitialURL().then((u) => {
+      if (u && (u.includes('pl=') || u.includes('list=') || u.includes('crew_pl='))) {
+        setTimeout(() => handleSharedUrl(u), 500);
+      }
+    }).catch(() => {});
+
+    const sub = Linking.addEventListener('url', (ev) => {
+      if (ev?.url && (ev.url.includes('pl=') || ev.url.includes('list=') || ev.url.includes('crew_pl='))) {
+        handleSharedUrl(ev.url);
+      }
+    });
+    return () => sub.remove();
   }, []);
 
   return (

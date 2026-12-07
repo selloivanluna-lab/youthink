@@ -16,13 +16,14 @@ import * as DocumentPicker from 'expo-document-picker';
 import { api, CrewTrack } from '../lib/api';
 import { downloadFile } from '../lib/downloads';
 import { supabase } from '../lib/supabase';
-import { useFocusEffect } from '@react-navigation/native';
+import { useFocusEffect, useNavigation, useRoute } from '@react-navigation/native';
 import QpAudio from '../../modules/qp-audio/src/QpAudioModule';
 import { NATIVE_AUDIO, useNativeAudio } from '../lib/nativeAudio';
 import { playerStore } from '../lib/playerStore';
 import { theme } from '../theme';
 import StarRating from '../components/StarRating';
 import { useRatings } from '../lib/ratingsStore';
+import { buildPlaylistShareUrls, compartirPlaylistNativo, compartirPorWhatsApp, copiarTextoPortapapeles } from '../lib/sharePlaylist';
 
 // ─── Types ───────────────────────────────────────────────────────────────────
 export interface CrewPlaylist {
@@ -85,6 +86,9 @@ const MIME_MAP: Record<string, string> = {
 // ─── Componente Principal ─────────────────────────────────────────────────────
 export default function LibraryCrew() {
   const native = useNativeAudio();
+  const navigation = useNavigation<any>();
+  const route = useRoute<any>();
+  const [shareUrlFeedback, setShareUrlFeedback] = useState<string | null>(null);
   const [tracks, setTracks] = useState<CrewTrack[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -198,6 +202,52 @@ export default function LibraryCrew() {
       playerStore.setState({ activeTab: 'Library Crew' });
     }, [])
   );
+
+  useEffect(() => {
+    const codeRaw = route.params?.openSharedCrewPl;
+    if (!codeRaw) return;
+    navigation.setParams({ openSharedCrewPl: undefined });
+    const codigo = String(codeRaw).trim().toUpperCase();
+    if (!codigo) return;
+
+    (async () => {
+      try {
+        // Primero verificar si ya está en playlists locales
+        const existente = playlists.find(
+          (p) => (p.shareCode || '').toUpperCase() === codigo || p.id.toUpperCase() === codigo
+        );
+        if (existente) {
+          setActiveTab('playlists');
+          setSelectedPlaylist(existente);
+          return;
+        }
+        const resp = await fetch(`${SUPABASE_URL}/rest/v1/events?tipo=eq.youthink_crew_playlists&select=*`, {
+          headers: { apikey: ANON_KEY, Authorization: `Bearer ${ANON_KEY}` },
+        });
+        if (resp.ok) {
+          const rows = await resp.json();
+          if (Array.isArray(rows) && rows.length > 0) {
+            const publicas: CrewPlaylist[] = JSON.parse(rows[0].notas || '[]');
+            const encontrada = publicas.find(
+              (p) => (p.shareCode || '').toUpperCase() === codigo || p.id.toUpperCase() === codigo
+            );
+            if (encontrada) {
+              setPlaylists((prev) => {
+                if (prev.some((p) => p.id === encontrada.id)) return prev;
+                const nuevas = [encontrada, ...prev];
+                AsyncStorage.setItem('qp_crew_playlists_v1', JSON.stringify(nuevas)).catch(() => {});
+                return nuevas;
+              });
+              setActiveTab('playlists');
+              setSelectedPlaylist(encontrada);
+              return;
+            }
+          }
+        }
+        Alert.alert('No encontrada', `No se encontró la playlist compartida "${codigo}".`);
+      } catch (_) {}
+    })();
+  }, [route.params?.openSharedCrewPl, playlists.length]);
 
   // Sincronizar progreso y fin de canción con QpAudio nativo en Android
   useEffect(() => {
@@ -1629,46 +1679,125 @@ export default function LibraryCrew() {
       </Modal>
 
       {/* Modal: Compartir Playlist */}
-      <Modal visible={shareModalOpen} transparent animationType="fade" onRequestClose={() => setShareModalOpen(false)}>
+      <Modal visible={shareModalOpen} transparent animationType="fade" onRequestClose={() => { setShareModalOpen(false); setShareUrlFeedback(null); }}>
         <View style={s.modalOverlay}>
           <View style={s.modalBox}>
             <Text style={s.modalTitle}>🔗 Compartir Playlist Crew</Text>
-            {playlistToShare ? (
-              <>
-                <Text style={{ color: theme.colors.text, fontSize: 16, fontWeight: '700', marginBottom: 4 }}>
-                  {playlistToShare.nombre}
-                </Text>
-                <Text style={{ color: theme.colors.textDim, fontSize: 13, marginBottom: 14 }}>
-                  {playlistToShare.isPublic ? '🌐 Lista pública para la Crew' : '🔒 Actualmente es privada'}
-                </Text>
-
-                <View style={s.shareCodeCard}>
-                  <Text style={s.shareCodeLabel}>Código de Importación:</Text>
-                  <Text style={s.shareCodeValue}>{playlistToShare.shareCode || playlistToShare.id}</Text>
-                  <Text style={s.shareCodeHint}>
-                    Cualquier miembro de la crew puede ingresar este código en "Importar" para tener la lista de inmediato.
+            {playlistToShare ? (() => {
+              const code = playlistToShare.shareCode || playlistToShare.id;
+              const { webUrl } = buildPlaylistShareUrls({
+                id: playlistToShare.id,
+                nombre: playlistToShare.nombre,
+                isCrew: true,
+                shareCode: code,
+              });
+              const asegurarPublica = async () => {
+                if (!playlistToShare.isPublic) {
+                  const actualizadas = playlists.map((p) =>
+                    p.id === playlistToShare.id ? { ...p, isPublic: true, shareCode: p.shareCode || generarCodigoShare() } : p
+                  );
+                  await persistirPlaylists(actualizadas);
+                  setPlaylistToShare({ ...playlistToShare, isPublic: true });
+                }
+              };
+              const sharePayload = {
+                id: playlistToShare.id,
+                nombre: playlistToShare.nombre,
+                itemsCount: playlistToShare.trackIds.length,
+                isCrew: true,
+                shareCode: code,
+              };
+              return (
+                <>
+                  <Text style={{ color: theme.colors.text, fontSize: 16, fontWeight: '700', marginBottom: 4 }}>
+                    {playlistToShare.nombre}
                   </Text>
-                </View>
+                  <Text style={{ color: theme.colors.textDim, fontSize: 13, marginBottom: 12 }}>
+                    {playlistToShare.isPublic ? '🌐 Lista pública para la Crew' : '🔒 Privada (se volverá pública al compartir el enlace)'}
+                  </Text>
 
-                <Pressable
-                  focusable={true}
-                  style={[s.privacyToggleRow, playlistToShare.isPublic && s.privacyToggleRowActive, { marginBottom: 14 }]}
-                  onPress={() => alternarVisibilidadPlaylist(playlistToShare)}
-                >
-                  <Text style={{ fontSize: 20 }}>{playlistToShare.isPublic ? '🌐' : '🔒'}</Text>
-                  <View style={{ flex: 1 }}>
-                    <Text style={s.privacyToggleTitle}>
-                      {playlistToShare.isPublic ? 'Compartida con la Crew' : 'Privada'}
+                  <View style={s.shareCodeCard}>
+                    <Text style={s.shareCodeLabel}>URL compartible:</Text>
+                    <Text style={{ color: theme.colors.text, fontSize: 12, textAlign: 'center', marginBottom: 8 }} selectable>
+                      {webUrl}
                     </Text>
-                    <Text style={s.privacyToggleSub}>
-                      Tocá para alternar visibilidad pública/privada.
+                    <Text style={s.shareCodeLabel}>Código de Importación:</Text>
+                    <Text style={s.shareCodeValue}>{code}</Text>
+                    <Text style={s.shareCodeHint}>
+                      Quien abra la URL o ingrese este código en "Importar" accede a la playlist al instante.
                     </Text>
                   </View>
-                </Pressable>
-              </>
-            ) : null}
 
-            <Pressable focusable={true} style={s.modalCloseBtn} onPress={() => setShareModalOpen(false)}>
+                  {shareUrlFeedback ? (
+                    <Text style={{ color: '#4ade80', fontSize: 12, fontWeight: '700', textAlign: 'center', marginBottom: 10 }}>
+                      {shareUrlFeedback}
+                    </Text>
+                  ) : null}
+
+                  <View style={{ gap: 8, marginBottom: 12 }}>
+                    <Pressable
+                      focusable={Platform.isTV}
+                      style={[s.confirmBtn, { width: '100%', paddingVertical: 11 }]}
+                      onPress={async () => {
+                        await asegurarPublica();
+                        const res = await compartirPlaylistNativo(sharePayload);
+                        if (res.copied) setShareUrlFeedback('✅ URL copiada al portapapeles');
+                      }}
+                    >
+                      <Text style={s.confirmBtnText}>📤 Compartir por URL</Text>
+                    </Pressable>
+                    <View style={{ flexDirection: 'row', gap: 8 }}>
+                      <Pressable
+                        focusable={Platform.isTV}
+                        style={[s.cancelBtn, { flex: 1 }]}
+                        onPress={async () => {
+                          await asegurarPublica();
+                          if (Platform.OS === 'web') {
+                            const ok = await copiarTextoPortapapeles(webUrl);
+                            setShareUrlFeedback(ok ? '✅ URL copiada al portapapeles' : 'No se pudo copiar');
+                          } else {
+                            await compartirPlaylistNativo(sharePayload);
+                          }
+                        }}
+                      >
+                        <Text style={s.cancelBtnText}>{Platform.OS === 'web' ? '📋 Copiar URL' : '📋 Copiar / Enviar'}</Text>
+                      </Pressable>
+                      <Pressable
+                        focusable={Platform.isTV}
+                        style={[s.cancelBtn, { flex: 1, borderColor: 'rgba(37, 211, 102, 0.45)', backgroundColor: 'rgba(37, 211, 102, 0.14)' }]}
+                        onPress={async () => {
+                          await asegurarPublica();
+                          await compartirPorWhatsApp(sharePayload);
+                        }}
+                      >
+                        <Text style={{ color: '#4ade80', fontWeight: '700', fontSize: 13 }}>💬 WhatsApp</Text>
+                      </Pressable>
+                    </View>
+                  </View>
+
+                  <Pressable
+                    focusable={true}
+                    style={[s.privacyToggleRow, playlistToShare.isPublic && s.privacyToggleRowActive, { marginBottom: 14 }]}
+                    onPress={async () => {
+                      await alternarVisibilidadPlaylist(playlistToShare);
+                      setPlaylistToShare({ ...playlistToShare, isPublic: !playlistToShare.isPublic });
+                    }}
+                  >
+                    <Text style={{ fontSize: 20 }}>{playlistToShare.isPublic ? '🌐' : '🔒'}</Text>
+                    <View style={{ flex: 1 }}>
+                      <Text style={s.privacyToggleTitle}>
+                        {playlistToShare.isPublic ? 'Compartida con la Crew' : 'Privada'}
+                      </Text>
+                      <Text style={s.privacyToggleSub}>
+                        Tocá para alternar visibilidad pública/privada.
+                      </Text>
+                    </View>
+                  </Pressable>
+                </>
+              );
+            })() : null}
+
+            <Pressable focusable={true} style={s.modalCloseBtn} onPress={() => { setShareModalOpen(false); setShareUrlFeedback(null); }}>
               <Text style={s.modalCloseBtnText}>Cerrar</Text>
             </Pressable>
           </View>

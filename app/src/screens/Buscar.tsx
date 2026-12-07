@@ -29,7 +29,20 @@ import { NATIVE_AUDIO, useNativeAudio } from '../lib/nativeAudio';
 import QpAudio from '../../modules/qp-audio/src/QpAudioModule';
 import { buscarLyrics, traducirLyrics, LyricsData } from '../lib/lyrics';
 import { getPlaylists, getLocalPlaylists, createPlaylist, addToPlaylist, getPlaylistItems, removeFromPlaylist, updatePlaylist, deletePlaylist, guardarPlaylistCompleta, Playlist, PlaylistItem } from '../lib/playlists';
-import { obtenerListasYouTube, agregarItemAPlaylistYouTube, obtenerItemsPlaylistYouTube, CACHE_YT_ITEMS_PREFIX } from '../lib/youtubeAuth';
+import {
+  obtenerListasYouTube,
+  agregarItemAPlaylistYouTube,
+  obtenerItemsPlaylistYouTube,
+  crearPlaylistYouTube,
+  eliminarItemPlaylistYouTube,
+  renombrarPlaylistYouTube,
+  eliminarPlaylistYouTube,
+  obtenerTokenYouTube,
+  verificarPermisoEscrituraYouTube,
+  CACHE_YT_ITEMS_PREFIX,
+} from '../lib/youtubeAuth';
+import SharePlaylistModal from '../components/SharePlaylistModal';
+import { obtenerPlaylistCompartida, SharePlaylistPayload, SharedPlaylistData } from '../lib/sharePlaylist';
 import { sintonizarRadioInteligente, extenderRadioDiverso } from '../lib/radioAlgorithm';
 import { useCast, CAST_ANDROID } from '../lib/cast';
 import { TvPressable } from '../lib/useTvFocus';
@@ -630,6 +643,13 @@ export default function Buscar() {
   // Renombrar playlist
   const [renombrando, setRenombrando] = useState<Playlist | null>(null);
   const [renombreTexto, setRenombreTexto] = useState('');
+  // Compartir / abrir playlist por URL
+  const [sharePlaylistTarget, setSharePlaylistTarget] = useState<SharePlaylistPayload | null>(null);
+  const [sharedPlViewer, setSharedPlViewer] = useState<SharedPlaylistData | null>(null);
+  const [loadingSharedPl, setLoadingSharedPl] = useState(false);
+  const [ytLinkedInModal, setYtLinkedInModal] = useState(false);
+  const [ytSoloLecturaModal, setYtSoloLecturaModal] = useState(false);
+  const [crearEnYouTube, setCrearEnYouTube] = useState(true);
 
   // Radio inteligente: Likes y Dislikes para afinar la estación en vivo
   const [radioLikes, setRadioLikes] = useState<Set<string>>(new Set());
@@ -2561,7 +2581,25 @@ async function buscar(tipo?: 'all' | 'videos' | 'songs' | 'playlists', mas = fal
       aplicarVelocidad(pSpeed);
       navigation.setParams({ autoSetSpeed: undefined });
     }
-  }, [route.params?.autoPlayId, route.params?.autoSetSpeed]);
+
+    const sharedPlId = route.params?.openSharedPlaylistId;
+    if (sharedPlId) {
+      navigation.setParams({ openSharedPlaylistId: undefined });
+      setLoadingSharedPl(true);
+      obtenerPlaylistCompartida(String(sharedPlId))
+        .then((data) => {
+          if (data && data.tracks.length > 0) {
+            setSharedPlViewer(data);
+          } else {
+            Alert.alert('Playlist no disponible', 'No se pudo cargar esa playlist compartida (puede ser privada o inválida).');
+          }
+        })
+        .catch(() => {
+          Alert.alert('Error', 'No se pudo cargar la playlist compartida.');
+        })
+        .finally(() => setLoadingSharedPl(false));
+    }
+  }, [route.params?.autoPlayId, route.params?.autoSetSpeed, route.params?.openSharedPlaylistId]);
   function saltar(t: number) {
     const durTotal = dur > 0 ? dur : (actual?.duration || 0);
     const target = Math.max(0, Math.min(durTotal || 0, t || 0));
@@ -2894,6 +2932,13 @@ async function buscar(tipo?: 'all' | 'videos' | 'songs' | 'playlists', mas = fal
     setPlaylistModalOpen(true);
     setCargandoPlaylists(true);
 
+    verificarPermisoEscrituraYouTube()
+      .then((info) => {
+        setYtLinkedInModal(info.hasToken);
+        setYtSoloLecturaModal(info.hasToken && !info.hasWriteScope);
+      })
+      .catch(() => {});
+
     // 1. Mostrar de inmediato usando getPlaylists() que ya filtra tombstones
     try {
       const locales = await getPlaylists(); // filtra eliminadas
@@ -2902,7 +2947,7 @@ async function buscar(tipo?: 'all' | 'videos' | 'songs' | 'playlists', mas = fal
         const rawYT = await AsyncStorage.getItem('qp_cache_yt_playlists');
         if (rawYT) cachedYT = JSON.parse(rawYT);
       } catch (_) {}
-      const inmediatas = [...locales, ...cachedYT.filter((y) => !locales.some((l) => l.id === y.id))];
+      const inmediatas = [...cachedYT, ...locales.filter((l) => !cachedYT.some((y) => y.id === l.id))];
       if (inmediatas.length > 0) {
         setPlaylists(inmediatas);
         setCargandoPlaylists(false);
@@ -2920,19 +2965,20 @@ async function buscar(tipo?: 'all' | 'videos' | 'songs' | 'playlists', mas = fal
         } catch (_) {}
       }
 
-      let todas: Playlist[] = [...data];
-
+      let ytListas: Playlist[] = [];
       try {
-        const ytListas = await obtenerListasYouTube();
-        if (Array.isArray(ytListas) && ytListas.length > 0) {
-          const ids = new Set(todas.map((p) => p.id));
-          ytListas.forEach((yl) => {
-            if (!ids.has(yl.id)) todas.push(yl);
-          });
-        }
+        const resYt = await obtenerListasYouTube();
+        if (Array.isArray(resYt)) ytListas = resYt;
       } catch (e) {
         console.warn('[ModalPlaylists] Error cargando listas de YouTube:', e);
       }
+
+      // Mostrar primero las listas reales de YouTube si existen, luego las locales de YouThink
+      const todas: Playlist[] = [...ytListas];
+      const ids = new Set(todas.map((p) => p.id));
+      data.forEach((loc) => {
+        if (!ids.has(loc.id)) todas.push(loc);
+      });
 
       setPlaylists(todas);
     } catch (e) {
@@ -2951,10 +2997,84 @@ async function buscar(tipo?: 'all' | 'videos' | 'songs' | 'playlists', mas = fal
     setAddingToPlaylist(true);
     try {
       if (playlist.id.startsWith('yt_')) {
-        // Para listas de YouTube: agregar SOLO vía agregarItemAPlaylistYouTube
-        // que ya actualiza el caché correcto (qp_cache_yt_items_XXXXX).
-        // NO llamar a addToPlaylist que usa una clave distinta y confunde.
+        // Para listas de YouTube: agregar vía agregarItemAPlaylistYouTube (con auto-refresh y detección de permisos)
         const res = await agregarItemAPlaylistYouTube(playlist.id, actual);
+        if (res.needsScopeUpgrade) {
+          setYtSoloLecturaModal(true);
+          Alert.alert(
+            '🔒 Permiso de solo lectura',
+            'Tu cuenta de YouTube se vinculó antes con permiso de solo lectura y Google bloqueó el guardado. Tocá "Re-vincular en Sesión" una vez para habilitar guardar canciones en tus listas reales.',
+            [
+              { text: 'Después', style: 'cancel' },
+              {
+                text: 'Re-vincular en Sesión',
+                onPress: () => {
+                  setPlaylistModalOpen(false);
+                  navigation.navigate('Sesión' as never);
+                },
+              },
+            ]
+          );
+          setAddingToPlaylist(false);
+          return;
+        }
+        if (res.needsReauth) {
+          Alert.alert(
+            'Sesión de YouTube caducada',
+            'Vinculá o renová tu cuenta de YouTube en la pestaña Sesión para guardar canciones en tus listas reales.',
+            [
+              { text: 'Cancelar', style: 'cancel' },
+              {
+                text: 'Ir a Sesión',
+                onPress: () => {
+                  setPlaylistModalOpen(false);
+                  navigation.navigate('Sesión' as never);
+                },
+              },
+            ]
+          );
+          setAddingToPlaylist(false);
+          return;
+        }
+        if (res.reason === 'not_youtube_track') {
+          Alert.alert('Track local / Crew', res.errorMessage || 'Esta pista no existe en YouTube; guardala en una lista local de YouThink.');
+          setAddingToPlaylist(false);
+          return;
+        }
+
+        setPlaylistModalOpen(false);
+        setNuevaListaNombre('');
+        if (!res.alreadyInYt) {
+          setPlaylists((prev) =>
+            prev.map((p) =>
+              p.id === playlist.id
+                ? { ...p, items_count: (p.items_count ?? 0) + 1 }
+                : p
+            )
+          );
+        }
+        Alert.alert(
+          '✅ Agregada',
+          res.enYt
+            ? (res.alreadyInYt
+                ? `"${actual.title}" ya estaba en tu lista "${playlist.nombre}" en YouTube 🎵`
+                : `"${actual.title}" se añadió a tu lista real "${playlist.nombre}" en YouTube 🎵`)
+            : `"${actual.title}" se guardó y quedó en cola para sincronizarse con YouTube apenas vuelva la conexión${res.errorMessage ? ` (${res.errorMessage})` : ''}.`
+        );
+      } else {
+        // Para listas locales / Supabase
+        await addToPlaylist(playlist.id, actual);
+        // Si además existe una lista de YouTube con el mismo nombre, sincronizarla también allí
+        let syncedHomonymYt = false;
+        const homonimaYT = playlists.find(
+          (p) => p.id.startsWith('yt_') && p.nombre.trim().toLowerCase() === playlist.nombre.trim().toLowerCase()
+        );
+        if (homonimaYT) {
+          try {
+            const ytRes = await agregarItemAPlaylistYouTube(homonimaYT.id, actual);
+            if (ytRes.enYt) syncedHomonymYt = true;
+          } catch (_) {}
+        }
         setPlaylistModalOpen(false);
         setNuevaListaNombre('');
         setPlaylists((prev) =>
@@ -2966,21 +3086,8 @@ async function buscar(tipo?: 'all' | 'videos' | 'songs' | 'playlists', mas = fal
         );
         Alert.alert(
           '✅ Agregada',
-          `"${actual.title}" se añadió a tu lista "${playlist.nombre}"${res.enYt ? ' en YouTube 🎵' : ' (localmente — se sincronizará cuando haya conexión)'}`
+          `"${actual.title}" se añadió a "${playlist.nombre}"${syncedHomonymYt ? ' (y a tu lista homónima en YouTube 🎵)' : ''}`
         );
-      } else {
-        // Para listas locales / Supabase
-        await addToPlaylist(playlist.id, actual);
-        setPlaylistModalOpen(false);
-        setNuevaListaNombre('');
-        setPlaylists((prev) =>
-          prev.map((p) =>
-            p.id === playlist.id
-              ? { ...p, items_count: (p.items_count ?? 0) + 1 }
-              : p
-          )
-        );
-        Alert.alert('✅ Agregada', `"${actual.title}" se añadió a "${playlist.nombre}"`);
       }
     } catch (e: any) {
       Alert.alert('Error', e?.message || 'No se pudo agregar a la lista');
@@ -2993,46 +3100,57 @@ async function buscar(tipo?: 'all' | 'videos' | 'songs' | 'playlists', mas = fal
     if (!nombre) return;
     setCreandoLista(true);
     try {
-      // Intentar crear también en YouTube si hay token
-      const ytToken = await AsyncStorage.getItem('qp_yt_access_token');
-      let ytPlaylistId: string | null = null;
-      if (ytToken) {
-        try {
-          const res = await fetch('https://www.googleapis.com/youtube/v3/playlists?part=snippet,status', {
-            method: 'POST',
-            headers: { Authorization: 'Bearer ' + ytToken, 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              snippet: { title: nombre, description: 'Creada desde YouThink' },
-              status: { privacyStatus: 'private' },
-            }),
-          });
-          const data = await res.json();
-          if (data?.id) ytPlaylistId = data.id;
-        } catch {}
+      const ytToken = await obtenerTokenYouTube();
+
+      if (ytToken && crearEnYouTube) {
+        const ytRes = await crearPlaylistYouTube(nombre, 'private');
+        if (ytRes.ok && ytRes.playlist) {
+          let addedInYt = false;
+          if (actual) {
+            const addRes = await agregarItemAPlaylistYouTube(ytRes.playlist.id, actual);
+            addedInYt = addRes.enYt;
+            if (addRes.enYt) ytRes.playlist.items_count = 1;
+          }
+          setPlaylists((prev) => [ytRes.playlist as Playlist, ...prev.filter((p) => p.id !== ytRes.playlist!.id)]);
+          setPlaylistModalOpen(false);
+          setNuevaListaNombre('');
+          if (actual) {
+            Alert.alert(
+              '✅ Lista creada en YouTube',
+              `"${actual.title}" se añadió a tu lista real "${nombre}"${addedInYt ? ' en YouTube 🎵' : ' (en cola de sincronización)'}`
+            );
+          }
+          setCreandoLista(false);
+          return;
+        }
+
+        if (ytRes.needsScopeUpgrade) {
+          setYtSoloLecturaModal(true);
+          Alert.alert(
+            '🔒 Permiso de solo lectura',
+            'Tu sesión de YouTube solo tiene permisos de lectura. Re-vinculala en Sesión para crear listas reales en YouTube.',
+            [
+              { text: 'Crear solo local', onPress: async () => {
+                const pl = await createPlaylist(nombre);
+                if (actual) await addToPlaylist(pl.id, actual);
+                setPlaylists((prev) => [pl, ...prev]);
+                setPlaylistModalOpen(false);
+                setNuevaListaNombre('');
+              }},
+              { text: 'Ir a Sesión', onPress: () => { setPlaylistModalOpen(false); navigation.navigate('Sesión' as never); } },
+            ]
+          );
+          setCreandoLista(false);
+          return;
+        }
       }
 
-      // Crear en Supabase/local
+      // Crear lista local / Supabase (cuando no hay YT vinculado o eligió solo local)
       const pl = await createPlaylist(nombre);
-
-      // Si se creó en YouTube, agregar la canción actual también ahí
-      if (actual && ytPlaylistId && ytToken) {
-        try {
-          await fetch('https://www.googleapis.com/youtube/v3/playlistItems?part=snippet', {
-            method: 'POST',
-            headers: { Authorization: 'Bearer ' + ytToken, 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              snippet: {
-                playlistId: ytPlaylistId,
-                resourceId: { kind: 'youtube#video', videoId: actual.id },
-              },
-            }),
-          });
-        } catch {}
-      }
-
       if (actual) {
         await addToPlaylist(pl.id, actual);
-        Alert.alert('✅ Lista creada', `"${actual.title}" se añadió a "${nombre}"${ytPlaylistId ? ' (y en YouTube 🎵)' : ''}`);
+        pl.items_count = 1;
+        Alert.alert('✅ Lista creada', `"${actual.title}" se añadió a "${nombre}" (YouThink)`);
       }
       setPlaylists((prev) => [pl, ...prev]);
       setPlaylistModalOpen(false);
@@ -3075,17 +3193,8 @@ async function buscar(tipo?: 'all' | 'videos' | 'songs' | 'playlists', mas = fal
     setDeletingItem(ytId);
     try {
       if (managingPlaylist.id.startsWith('yt_')) {
-        const cleanId = (ytId || '').trim().replace(/^.*[?&]v=/, '').split('&')[0].split('?')[0];
-        const plId = managingPlaylist.id.replace(/^yt_/, '');
-        const cacheKey = CACHE_YT_ITEMS_PREFIX + plId;
-        try {
-          const raw = await AsyncStorage.getItem(cacheKey);
-          if (raw) {
-            const parsed = JSON.parse(raw);
-            const filtrados = parsed.filter((it: any) => (it.id !== cleanId && it.yt_id !== cleanId && it.id !== ytId && it.yt_id !== ytId));
-            await AsyncStorage.setItem(cacheKey, JSON.stringify(filtrados));
-          }
-        } catch (_) {}
+        const targetItem = managingItems.find((it) => it.yt_id === ytId || it.id === ytId) as any;
+        await eliminarItemPlaylistYouTube(managingPlaylist.id, ytId, targetItem?.playlistItemId);
         setManagingItems((prev) => prev.filter((it) => it.yt_id !== ytId && it.id !== ytId));
       } else {
         await removeFromPlaylist(managingPlaylist.id, ytId);
@@ -3162,9 +3271,14 @@ async function buscar(tipo?: 'all' | 'videos' | 'songs' | 'playlists', mas = fal
 
   async function confirmarRenombrar() {
     if (!renombrando || !renombreTexto.trim()) return;
+    const nuevoNombre = renombreTexto.trim();
     try {
-      await updatePlaylist(renombrando.id, renombreTexto.trim());
-      setPlaylists((prev) => prev.map((p) => p.id === renombrando.id ? { ...p, nombre: renombreTexto.trim() } : p));
+      if (renombrando.id.startsWith('yt_')) {
+        await renombrarPlaylistYouTube(renombrando.id, nuevoNombre);
+      } else {
+        await updatePlaylist(renombrando.id, nuevoNombre);
+      }
+      setPlaylists((prev) => prev.map((p) => p.id === renombrando.id ? { ...p, nombre: nuevoNombre } : p));
       setRenombrando(null);
     } catch (e: any) {
       Alert.alert('Error', e?.message || 'No se pudo renombrar');
@@ -3174,7 +3288,7 @@ async function buscar(tipo?: 'all' | 'videos' | 'songs' | 'playlists', mas = fal
   function eliminarLista(playlist: Playlist) {
     Alert.alert(
       '🗑️ Eliminar lista',
-      `¿Seguro que querés borrar la lista "${playlist.nombre}"?`,
+      `¿Seguro que querés borrar la lista "${playlist.nombre}"${playlist.id.startsWith('yt_') ? ' (también se eliminará de YouTube)' : ''}?`,
       [
         { text: 'Cancelar', style: 'cancel' },
         {
@@ -3182,7 +3296,11 @@ async function buscar(tipo?: 'all' | 'videos' | 'songs' | 'playlists', mas = fal
           style: 'destructive',
           onPress: async () => {
             try {
-              await deletePlaylist(playlist.id);
+              if (playlist.id.startsWith('yt_')) {
+                await eliminarPlaylistYouTube(playlist.id);
+              } else {
+                await deletePlaylist(playlist.id);
+              }
               setPlaylists((prev) => prev.filter((p) => p.id !== playlist.id));
             } catch (e: any) {
               Alert.alert('Error', e?.message || 'No se pudo eliminar la lista');
@@ -3851,6 +3969,24 @@ Contá algo interesante: curiosidades del artista, contexto del álbum, hito his
                 </TvPressable>
                 <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, marginLeft: 8 }}>
                   <TvPressable
+                    onPress={() => setSharePlaylistTarget({
+                      id: item.id,
+                      nombre: item.title.replace(/^Lista\s*-\s*/i, '').trim(),
+                    })}
+                    style={{
+                      paddingHorizontal: 9,
+                      paddingVertical: 6,
+                      borderRadius: 8,
+                      backgroundColor: theme.colors.surface2,
+                      borderWidth: 1,
+                      borderColor: theme.colors.border,
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                    }}
+                  >
+                    <Text style={{ fontSize: 13 }}>🔗</Text>
+                  </TvPressable>
+                  <TvPressable
                     onPress={() => guardarPlaylistEnFavoritos(item)}
                     style={{
                       paddingHorizontal: 9,
@@ -4411,8 +4547,33 @@ Contá algo interesante: curiosidades del artista, contexto del álbum, hito his
           <Pressable focusable={true} style={[s.eqPanel, { maxHeight: '80%' }]} onPress={() => {}}>
             <Text style={s.eqTitle}>➕ Añadir a lista</Text>
             <Text style={[s.eqFoot, { marginTop: -8, marginBottom: 8, textAlign: 'left' }]}>
-              📋 ver y borrar canciones · ✏️ renombrar · 🗑️ borrar la lista entera
+              🔗 compartir · 📋 ver temas · ✏️ renombrar · 🗑️ borrar
             </Text>
+
+            {ytSoloLecturaModal ? (
+              <View style={{ backgroundColor: 'rgba(212, 175, 55, 0.14)', borderWidth: 1, borderColor: theme.colors.gold, borderRadius: 8, padding: 10, marginBottom: 10, flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+                <Text style={{ flex: 1, color: theme.colors.gold, fontSize: 11, fontWeight: '700' }}>
+                  🔒 Tu YouTube está en modo solo lectura. Re-vinculá en Sesión para guardar canciones en tus listas reales.
+                </Text>
+                <Pressable
+                  focusable={Platform.isTV}
+                  onPress={() => { setPlaylistModalOpen(false); navigation.navigate('Sesión' as never); }}
+                  style={{ backgroundColor: theme.colors.gold, borderRadius: 6, paddingHorizontal: 10, paddingVertical: 6 }}
+                >
+                  <Text style={{ color: '#111', fontSize: 11, fontWeight: '800' }}>Ir</Text>
+                </Pressable>
+              </View>
+            ) : !ytLinkedInModal ? (
+              <Pressable
+                focusable={Platform.isTV}
+                onPress={() => { setPlaylistModalOpen(false); navigation.navigate('Sesión' as never); }}
+                style={{ backgroundColor: theme.colors.surface2, borderWidth: 1, borderColor: theme.colors.border, borderRadius: 8, padding: 8, marginBottom: 10 }}
+              >
+                <Text style={{ color: theme.colors.textDim, fontSize: 11 }}>
+                  💡 Vinculá tu cuenta de YouTube en <Text style={{ color: theme.colors.gold, fontWeight: '700' }}>Sesión</Text> para guardar directo en tus listas reales de YouTube.
+                </Text>
+              </Pressable>
+            ) : null}
 
             {/* Nueva lista */}
             <View style={s.plNewRow}>
@@ -4436,6 +4597,18 @@ Contá algo interesante: curiosidades del artista, contexto del álbum, hito his
                 )}
               </Pressable>
             </View>
+
+            {ytLinkedInModal ? (
+              <Pressable
+                focusable={Platform.isTV}
+                onPress={() => setCrearEnYouTube((v) => !v)}
+                style={{ marginBottom: 8, alignSelf: 'flex-start' }}
+              >
+                <Text style={{ color: crearEnYouTube ? theme.colors.gold : theme.colors.textDim, fontSize: 11, fontWeight: '700' }}>
+                  {crearEnYouTube ? '☑️ Crear nueva lista también en YouTube' : '⬜ Crear nueva lista solo en YouThink'}
+                </Text>
+              </Pressable>
+            ) : null}
 
             {/* Listas existentes */}
             {cargandoPlaylists ? (
@@ -4466,6 +4639,16 @@ Contá algo interesante: curiosidades del artista, contexto del álbum, hito his
                           </Text>
                         </View>
                         {addingToPlaylist ? <ActivityIndicator color={theme.colors.gold} size="small" /> : <Text style={s.plItemArrow}>›</Text>}
+                      </Pressable>
+                      {/* Botón para compartir playlist */}
+                      <Pressable focusable={Platform.isTV}
+                        style={{ padding: 9, marginLeft: 4, borderRadius: 10, borderWidth: 1, borderColor: theme.colors.border, backgroundColor: theme.colors.surface2 }}
+                        onPress={() => {
+                          setPlaylistModalOpen(false);
+                          setSharePlaylistTarget({ id: item.id, nombre: item.nombre, itemsCount: item.items_count });
+                        }}
+                      >
+                        <Text style={{ fontSize: 15 }}>🔗</Text>
                       </Pressable>
                       {/* Botón para ver y gestionar items */}
                       <Pressable focusable={true}
@@ -4501,8 +4684,36 @@ Contá algo interesante: curiosidades del artista, contexto del álbum, hito his
       <Modal visible={!!managingPlaylist} transparent animationType="fade" onRequestClose={() => setManagingPlaylist(null)}>
         <Pressable focusable={true} style={s.eqBackdrop} onPress={() => setManagingPlaylist(null)}>
           <Pressable focusable={true} style={[s.eqPanel, { maxHeight: '85%' }]} onPress={() => {}}>
-            <Text style={s.eqTitle} numberOfLines={1}>📋 {managingPlaylist?.nombre}</Text>
-            <Text style={[s.eqFoot, { marginTop: -8, marginBottom: 8, textAlign: 'left' }]}>
+            <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+              <Text style={[s.eqTitle, { flex: 1, marginBottom: 0 }]} numberOfLines={1}>📋 {managingPlaylist?.nombre}</Text>
+              {managingPlaylist ? (
+                <Pressable
+                  focusable={Platform.isTV}
+                  style={{ paddingHorizontal: 10, paddingVertical: 6, borderRadius: 8, borderWidth: 1, borderColor: theme.colors.gold, backgroundColor: 'rgba(212,175,55,0.14)' }}
+                  onPress={() => {
+                    const mp = managingPlaylist;
+                    setManagingPlaylist(null);
+                    setSharePlaylistTarget({
+                      id: mp.id,
+                      nombre: mp.nombre,
+                      itemsCount: managingItems.length,
+                      items: managingItems.map((it) => ({
+                        id: it.yt_id,
+                        title: it.title,
+                        channel: it.channel,
+                        thumb: it.thumb,
+                        duration: it.duration,
+                        url: `https://www.youtube.com/watch?v=${it.yt_id}`,
+                        kind: 'song' as const,
+                      })),
+                    });
+                  }}
+                >
+                  <Text style={{ color: theme.colors.gold, fontSize: 12, fontWeight: '800' }}>🔗 Compartir</Text>
+                </Pressable>
+              ) : null}
+            </View>
+            <Text style={[s.eqFoot, { marginTop: 4, marginBottom: 8, textAlign: 'left' }]}>
               Tocá 🗑️ para borrar una canción de la lista.
             </Text>
             {loadingManagingItems ? (
@@ -4828,6 +5039,113 @@ Contá algo interesante: curiosidades del artista, contexto del álbum, hito his
           </Pressable>
         </Modal>
       ) : null}
+
+      {/* Modal para ver y reproducir playlist compartida por URL */}
+      <Modal visible={loadingSharedPl || !!sharedPlViewer} transparent animationType="fade" onRequestClose={() => { setSharedPlViewer(null); setLoadingSharedPl(false); }}>
+        <Pressable focusable={Platform.isTV} style={s.eqBackdrop} onPress={() => { setSharedPlViewer(null); setLoadingSharedPl(false); }}>
+          <Pressable focusable={Platform.isTV} style={[s.eqPanel, { maxHeight: '86%' }]} onPress={() => {}}>
+            {loadingSharedPl ? (
+              <View style={{ alignItems: 'center', paddingVertical: 28, gap: 12 }}>
+                <ActivityIndicator color={theme.colors.gold} size="large" />
+                <Text style={{ color: theme.colors.textDim, fontSize: 13 }}>Cargando playlist compartida…</Text>
+              </View>
+            ) : sharedPlViewer ? (
+              <>
+                <Text style={s.eqTitle} numberOfLines={2}>
+                  {sharedPlViewer.source === 'youtube' ? '▶️ ' : '🎵 '}
+                  {sharedPlViewer.nombre}
+                </Text>
+                <Text style={[s.eqFoot, { marginTop: -8, marginBottom: 10, textAlign: 'left' }]}>
+                  Playlist compartida · {sharedPlViewer.tracks.length} {sharedPlViewer.tracks.length === 1 ? 'tema' : 'temas'}
+                </Text>
+                <View style={{ flexDirection: 'row', gap: 8, marginBottom: 10, flexWrap: 'wrap' }}>
+                  <Pressable
+                    focusable={Platform.isTV}
+                    style={[s.plCreateBtn, { flex: 1, minWidth: 110 }]}
+                    onPress={() => {
+                      const tracks = sharedPlViewer.tracks;
+                      setSharedPlViewer(null);
+                      if (tracks.length > 0) reproducir(tracks, 0, true);
+                    }}
+                  >
+                    <Text style={s.plCreateBtnText}>▶ Reproducir todo</Text>
+                  </Pressable>
+                  <Pressable
+                    focusable={Platform.isTV}
+                    style={{ backgroundColor: theme.colors.surface2, borderWidth: 1, borderColor: theme.colors.gold, borderRadius: 10, paddingHorizontal: 12, paddingVertical: 10, alignItems: 'center' }}
+                    onPress={() => {
+                      const tracks = sharedPlViewer.tracks;
+                      setSharedPlViewer(null);
+                      if (tracks.length > 0) {
+                        const rnd = Math.floor(Math.random() * tracks.length);
+                        setShuffle(true);
+                        shuffleRef.current = true;
+                        reproducir(tracks, rnd, true);
+                      }
+                    }}
+                  >
+                    <Text style={{ color: theme.colors.gold, fontWeight: '800', fontSize: 13 }}>🔀 Aleatorio</Text>
+                  </Pressable>
+                  <Pressable
+                    focusable={Platform.isTV}
+                    style={{ backgroundColor: theme.colors.surface2, borderWidth: 1, borderColor: theme.colors.border, borderRadius: 10, paddingHorizontal: 12, paddingVertical: 10, alignItems: 'center' }}
+                    onPress={async () => {
+                      const pl = await guardarPlaylistCompleta(sharedPlViewer.nombre, sharedPlViewer.tracks);
+                      setPlaylists((prev) => [pl, ...prev.filter((p) => p.id !== pl.id)]);
+                      Alert.alert('⭐ Guardada', `"${sharedPlViewer.nombre}" se guardó en tus listas.`);
+                    }}
+                  >
+                    <Text style={{ color: theme.colors.text, fontWeight: '700', fontSize: 13 }}>⭐ Guardar</Text>
+                  </Pressable>
+                  <Pressable
+                    focusable={Platform.isTV}
+                    style={{ backgroundColor: theme.colors.surface2, borderWidth: 1, borderColor: theme.colors.border, borderRadius: 10, paddingHorizontal: 12, paddingVertical: 10, alignItems: 'center' }}
+                    onPress={() => {
+                      const sp = sharedPlViewer;
+                      setSharedPlViewer(null);
+                      setSharePlaylistTarget({ id: sp.id, nombre: sp.nombre, itemsCount: sp.tracks.length, items: sp.tracks });
+                    }}
+                  >
+                    <Text style={{ color: theme.colors.gold, fontWeight: '700', fontSize: 13 }}>🔗</Text>
+                  </Pressable>
+                </View>
+                <FlatList
+                  data={sharedPlViewer.tracks}
+                  keyExtractor={(it, idx) => `${it.id}_${idx}`}
+                  style={{ maxHeight: 320 }}
+                  renderItem={({ item, index }) => (
+                    <Pressable
+                      focusable={Platform.isTV}
+                      style={{ flexDirection: 'row', alignItems: 'center', gap: 10, paddingVertical: 8, borderBottomWidth: 1, borderBottomColor: theme.colors.border }}
+                      onPress={() => {
+                        const tracks = sharedPlViewer.tracks;
+                        setSharedPlViewer(null);
+                        reproducir(tracks, index, true);
+                      }}
+                    >
+                      <Image source={{ uri: item.thumb }} style={{ width: 46, height: 32, borderRadius: 4, backgroundColor: '#000' }} />
+                      <View style={{ flex: 1 }}>
+                        <Text style={{ color: theme.colors.text, fontSize: 13, fontWeight: '600' }} numberOfLines={1}>{item.title}</Text>
+                        <Text style={{ color: theme.colors.textDim, fontSize: 11 }} numberOfLines={1}>{item.channel}</Text>
+                      </View>
+                      <Text style={{ color: theme.colors.gold, fontSize: 16 }}>▶</Text>
+                    </Pressable>
+                  )}
+                />
+                <Pressable focusable={Platform.isTV} style={[s.plCreateBtn, { marginTop: 12, alignSelf: 'flex-end', backgroundColor: theme.colors.surface2 }]} onPress={() => setSharedPlViewer(null)}>
+                  <Text style={[s.plCreateBtnText, { color: theme.colors.textDim }]}>Cerrar</Text>
+                </Pressable>
+              </>
+            ) : null}
+          </Pressable>
+        </Pressable>
+      </Modal>
+
+      <SharePlaylistModal
+        visible={!!sharePlaylistTarget}
+        playlist={sharePlaylistTarget}
+        onClose={() => setSharePlaylistTarget(null)}
+      />
 
       {/* ── Toast de feedback de radio ── */}
       {toastFeedback ? (
