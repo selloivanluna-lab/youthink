@@ -91,13 +91,32 @@ async function enrichWithCounts(playlists: Playlist[]): Promise<Playlist[]> {
 
 // ── Listas de reproducción ──
 
-export async function getPlaylists(): Promise<Playlist[]> {
+// Lectura solo local (sin red): para pintar el modal al instante.
+export async function getPlaylistsLocalesRapido(): Promise<Playlist[]> {
+  const [localList, deletedIds] = await Promise.all([getLocalPlaylists(), getDeletedIds()]);
+  return enrichWithCounts(localList.filter((p) => !deletedIds.has(p.id)));
+}
+
+let playlistsEnVuelo: Promise<Playlist[]> | null = null;
+
+// Llamadas concurrentes (mount + foco + cambio de sesión) comparten una sola consulta.
+export function getPlaylists(): Promise<Playlist[]> {
+  if (!playlistsEnVuelo) {
+    playlistsEnVuelo = cargarPlaylists().finally(() => {
+      playlistsEnVuelo = null;
+    });
+  }
+  return playlistsEnVuelo;
+}
+
+async function cargarPlaylists(): Promise<Playlist[]> {
   const localList = await getLocalPlaylists();
   const deletedIds = await getDeletedIds();
 
   // Intentar con Supabase si hay sesión activa
   try {
-    const { data: { user } } = await supabase.auth.getUser();
+    const { data: { session } } = await supabase.auth.getSession();
+    const user = session?.user;
     if (user) {
       console.log('[Playlists] Usuario logueado:', user.id, user.email);
       const { data, error } = await supabase
@@ -216,8 +235,8 @@ async function fetchRemoteItems(
   // que la lista se viera vacía hasta reiniciar la app.
   for (let intento = 0; intento < 2; intento++) {
     try {
-      const { data: { user } } = await supabase.auth.getUser();
-      if (!user) return { ok: false, items: [] };
+      const { data: { session } } = await supabase.auth.getSession();
+      if (!session?.user) return { ok: false, items: [] };
       const { data, error } = await supabase
         .from('youthink_playlist_items')
         .select('*')

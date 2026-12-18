@@ -7,7 +7,7 @@ import { supabase } from '../lib/supabase';
 import { theme } from '../theme';
 import { getPlaylists, getPlaylistItemsDetailed, createPlaylist, deletePlaylist, removeFromPlaylist, Playlist, PlaylistItem } from '../lib/playlists';
 import { useNavigation, useFocusEffect } from '@react-navigation/native';
-import { obtenerItemsPlaylistYouTube, refrescarTokenYouTube, crearPlaylistYouTube, eliminarItemPlaylistYouTube, verificarPermisoEscrituraYouTube, procesarColaPendienteYouTube, CACHE_YT_LISTAS_KEY } from '../lib/youtubeAuth';
+import { obtenerItemsPlaylistYouTube, obtenerListasYouTubeDetallado, crearPlaylistYouTube, eliminarItemPlaylistYouTube, verificarPermisoEscrituraYouTube, procesarColaPendienteYouTube } from '../lib/youtubeAuth';
 import SharePlaylistModal from '../components/SharePlaylistModal';
 import { SharePlaylistPayload } from '../lib/sharePlaylist';
 
@@ -112,25 +112,6 @@ export default function Sesion() {
     }
   }, []);
 
-  // Función para refrescar el token de YouTube automáticamente en segundo plano
-  const refrescarTokenYouTube = async (): Promise<string | null> => {
-    try {
-      const refreshToken = await AsyncStorage.getItem('qp_yt_refresh_token');
-      if (!refreshToken) return null;
-      const res = await fetch(`https://youthink-1.onrender.com/oauth/refresh?refresh_token=${encodeURIComponent(refreshToken)}`);
-      const data = await res.json();
-      if (data.ok && data.access_token) {
-        await AsyncStorage.setItem('qp_yt_access_token', data.access_token);
-        setYtToken(data.access_token);
-        setYtTokenExpirado(false);
-        return data.access_token;
-      }
-    } catch (e) {
-      console.warn('[YT Refresh]', e);
-    }
-    return null;
-  };
-
   const GOOGLE_CLIENT_ID = '74282824783-2r4cqfks9u5vgpmgap09o7jk0dvpq622.apps.googleusercontent.com';
 
   const conectarYouTubeDirecto = async () => {
@@ -182,58 +163,19 @@ export default function Sesion() {
   };
 
   // Carga las listas de YouTube del usuario con el access_token directo
-  const cargarListasYouTube = async (token: string) => {
+  const cargarListasYouTube = async (token: string, force = false) => {
     setCargandoYT(true);
     setYtTokenExpirado(false);
     setErrorListas('');
     cargarPerfilGoogle(token);
     try {
-      let allItems: Playlist[] = [];
-      let pageToken = '';
-      let tokenActual = token;
-      do {
-        const url = `https://www.googleapis.com/youtube/v3/playlists?part=snippet,contentDetails&mine=true&maxResults=50${pageToken ? '&pageToken=' + pageToken : ''}`;
-        let res = await fetch(url, { headers: { Authorization: 'Bearer ' + tokenActual } });
-        let json = await res.json();
-        if (json.error) {
-          if (json.error.code === 401) {
-            // Token expirado: intentar renovar automáticamente con el refresh_token
-            const nuevoToken = await refrescarTokenYouTube();
-            if (nuevoToken) {
-              tokenActual = nuevoToken;
-              setYtToken(nuevoToken);
-              res = await fetch(url, { headers: { Authorization: 'Bearer ' + nuevoToken } });
-              json = await res.json();
-              if (json.error) {
-                setYtTokenExpirado(true);
-                setErrorListas(json.error.message || 'Error de autorización');
-                break;
-              }
-            } else {
-              setYtTokenExpirado(true);
-              setErrorListas('Token de YouTube caducado');
-              break;
-            }
-          } else {
-            console.warn('[YT Playlists]', json.error);
-            setErrorListas(json.error.message || 'No se pudieron obtener las listas de YouTube');
-            break;
-          }
-        }
-        const items: Playlist[] = (json.items || []).map((it: any) => ({
-          id: 'yt_' + it.id,
-          nombre: it.snippet.title,
-          user_id: 'youtube',
-          created_at: it.snippet.publishedAt,
-          items_count: it.contentDetails?.itemCount,
-        }));
-        allItems = [...allItems, ...items];
-        pageToken = json.nextPageToken || '';
-      } while (pageToken);
-      setListasYT(allItems);
-      if (allItems.length > 0) {
-        AsyncStorage.setItem(CACHE_YT_LISTAS_KEY, JSON.stringify(allItems)).catch(() => {});
+      const res = await obtenerListasYouTubeDetallado({ force });
+      if (res.error) {
+        console.warn('[YT Playlists]', res.error);
+        setErrorListas(res.error);
+        setYtTokenExpirado(!!res.expirado);
       }
+      setListasYT(res.listas as Playlist[]);
       verificarPermisoEscrituraYouTube()
         .then((info) => {
           setYtSoloLectura(info.hasToken && !info.hasWriteScope);
@@ -809,7 +751,7 @@ export default function Sesion() {
           <Text style={s.cardTitle}>▶️ Mis listas de YouTube</Text>
           {ytToken && (
             <View style={{ flexDirection: 'row', gap: 10, alignItems: 'center' }}>
-              <Pressable onPress={() => cargarListasYouTube(ytToken)} style={{ padding: 4 }}>
+              <Pressable onPress={() => cargarListasYouTube(ytToken, true)} style={{ padding: 4 }}>
                 <Text style={{ color: theme.colors.gold, fontSize: 13, fontWeight: '700' }}>🔄</Text>
               </Pressable>
               <Pressable onPress={desconectarYouTube} style={{ padding: 4 }}>

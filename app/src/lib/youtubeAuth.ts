@@ -177,69 +177,142 @@ export async function verificarPermisoEscrituraYouTube(): Promise<{
   return { hasToken: true, hasWriteScope: cached !== '0' };
 }
 
+// Tiempo durante el cual una lista ya traída de YouTube no vuelve a pedirse a la red
+// (evita re-fetch al reabrir el modal/la pestaña Sesión varias veces seguidas).
+const YT_TTL_MS = 30000;
+const YT_TIMEOUT_MS = 15000;
+
+type ResultadoListasYt = { listas: any[]; ok: boolean; error?: string; expirado?: boolean };
+
+let listasEnVuelo: Promise<ResultadoListasYt> | null = null;
+let listasFrescasHasta = 0;
+const itemsEnVuelo = new Map<string, Promise<{ items: any[]; ok: boolean }>>();
+const itemsFrescosHasta = new Map<string, number>();
+
+/**
+ * GET a la YouTube Data API con timeout y reintentos con backoff en 429, 5xx y
+ * errores de red. Nunca lanza: devuelve el status y el JSON (con `error` si falló).
+ */
+async function ytGet(url: string, tok: string): Promise<{ status: number; json: any }> {
+  let ultimo: { status: number; json: any } = { status: 0, json: { error: { message: 'Sin conexión con YouTube' } } };
+  for (let intento = 0; intento < 3; intento++) {
+    if (intento > 0) await new Promise((r) => setTimeout(r, 800 * 2 ** (intento - 1)));
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), YT_TIMEOUT_MS);
+    try {
+      const r = await fetch(url, { headers: { Authorization: 'Bearer ' + tok }, signal: ctrl.signal });
+      const json = await r.json().catch(() => ({}));
+      ultimo = { status: r.status, json };
+      if (!(r.status === 429 || r.status >= 500)) return ultimo;
+    } catch (e: any) {
+      ultimo = {
+        status: 0,
+        json: { error: { message: e?.name === 'AbortError' ? 'YouTube tardó demasiado en responder' : 'Sin conexión con YouTube' } },
+      };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  return ultimo;
+}
+
+async function leerCacheListasYt(): Promise<any[]> {
+  try {
+    const raw = await AsyncStorage.getItem(CACHE_YT_LISTAS_KEY);
+    const parsed = raw ? JSON.parse(raw) : [];
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+// Descarga todas las páginas de listas. Las páginas son secuenciales porque cada
+// pageToken depende de la página anterior. Si una página falla, se considera
+// fallo total para no guardar una lista incompleta como si fuera la real.
+function refrescarListasYouTube(): Promise<ResultadoListasYt> {
+  if (!listasEnVuelo) {
+    listasEnVuelo = (async (): Promise<ResultadoListasYt> => {
+      const previas = await leerCacheListasYt();
+      try {
+        const resp = await ejecutarConTokenYouTube(async (tok) => {
+          let all: any[] = [];
+          let pageToken = '';
+          do {
+            const url = `https://www.googleapis.com/youtube/v3/playlists?part=snippet,contentDetails&mine=true&maxResults=50${
+              pageToken ? '&pageToken=' + pageToken : ''
+            }`;
+            const { status, json } = await ytGet(url, tok);
+            if (json.error) return { status, error: json.error };
+
+            const items = (json.items || []).map((it: any) => ({
+              id: 'yt_' + it.id,
+              nombre: it.snippet?.title || 'Lista de YouTube',
+              user_id: 'youtube',
+              created_at: it.snippet?.publishedAt || new Date().toISOString(),
+              items_count: it.contentDetails?.itemCount,
+            }));
+
+            all = all.concat(items);
+            pageToken = json.nextPageToken || '';
+          } while (pageToken);
+
+          return { data: all, status: 200 };
+        });
+
+        if (resp.data && Array.isArray(resp.data)) {
+          await AsyncStorage.setItem(CACHE_YT_LISTAS_KEY, JSON.stringify(resp.data));
+          listasFrescasHasta = Date.now() + YT_TTL_MS;
+          procesarColaPendienteYouTube().catch(() => {});
+          return { listas: resp.data, ok: true };
+        }
+
+        const msg = String(resp.error?.message || '').trim();
+        return {
+          listas: previas,
+          ok: false,
+          error: msg || `No se pudieron obtener las listas de YouTube (HTTP ${resp.status ?? '?'})`,
+          expirado: resp.status === 401 || msg.includes('Sin token'),
+        };
+      } catch (e: any) {
+        console.warn('[youtubeAuth] Error al actualizar listas de YouTube:', e);
+        return { listas: previas, ok: false, error: e?.message || 'Error de conexión' };
+      }
+    })().finally(() => {
+      listasEnVuelo = null;
+    });
+  }
+  return listasEnVuelo;
+}
+
+/**
+ * Listas de YouTube con errores visibles. Espera a la red salvo que la caché
+ * tenga menos de 30 s. Si la red falla, devuelve la caché con `ok: false` y `error`.
+ */
+export async function obtenerListasYouTubeDetallado(opts?: { force?: boolean }): Promise<ResultadoListasYt> {
+  const previas = await leerCacheListasYt();
+  if (!opts?.force && previas.length > 0 && Date.now() < listasFrescasHasta) {
+    return { listas: previas, ok: true };
+  }
+  return refrescarListasYouTube();
+}
+
 /**
  * Obtiene las listas de reproducción de la cuenta de YouTube vinculada.
  * Retorna inmediatamente la caché local para no bloquear la UI y en segundo
  * plano refresca contra Google API con auto-renovación de token si caducó.
+ * `onFresh` se llama cuando el refresco en segundo plano trae datos nuevos.
  */
-export async function obtenerListasYouTube(onFresh?: (listas: any[]) => void): Promise<any[]> {
-  let previas: any[] = [];
-  try {
-    const raw = await AsyncStorage.getItem(CACHE_YT_LISTAS_KEY);
-    if (raw) previas = JSON.parse(raw);
-  } catch {}
+export async function obtenerListasYouTube(
+  onFresh?: (listas: any[]) => void,
+  opts?: { force?: boolean }
+): Promise<any[]> {
+  const previas = await leerCacheListasYt();
+  if (!opts?.force && previas.length > 0 && Date.now() < listasFrescasHasta) return previas;
 
-  const refresco = (async () => {
-    try {
-      const resp = await ejecutarConTokenYouTube(async (tok) => {
-        let all: any[] = [];
-        let pageToken = '';
-        let lastError: any = null;
-        let lastStatus = 200;
-
-        do {
-          const url = `https://www.googleapis.com/youtube/v3/playlists?part=snippet,contentDetails&mine=true&maxResults=50${
-            pageToken ? '&pageToken=' + pageToken : ''
-          }`;
-          const r = await fetch(url, { headers: { Authorization: 'Bearer ' + tok } });
-          lastStatus = r.status;
-          const json = await r.json();
-
-          if (json.error) {
-            lastError = json.error;
-            break;
-          }
-
-          const items = (json.items || []).map((it: any) => ({
-            id: 'yt_' + it.id,
-            nombre: it.snippet?.title || 'Lista de YouTube',
-            user_id: 'youtube',
-            created_at: it.snippet?.publishedAt || new Date().toISOString(),
-            items_count: it.contentDetails?.itemCount,
-          }));
-
-          all = [...all, ...items];
-          pageToken = json.nextPageToken || '';
-        } while (pageToken);
-
-        if (lastError && all.length === 0) {
-          return { status: lastStatus, error: lastError };
-        }
-
-        return { data: all, status: 200 };
-      });
-
-      if (resp.data && Array.isArray(resp.data)) {
-        await AsyncStorage.setItem(CACHE_YT_LISTAS_KEY, JSON.stringify(resp.data));
-        if (onFresh) onFresh(resp.data);
-        procesarColaPendienteYouTube().catch(() => {});
-        return resp.data;
-      }
-    } catch (e) {
-      console.warn('[youtubeAuth] Error al actualizar listas de YouTube:', e);
-    }
-    return previas;
-  })();
+  const refresco = refrescarListasYouTube().then((res) => {
+    if (res.ok && onFresh) onFresh(res.listas);
+    return res.listas;
+  });
 
   if (previas.length > 0) {
     refresco.catch(() => {});
@@ -676,43 +749,31 @@ export async function ejecutarConTokenYouTube<T>(
  * Carga los items de una lista de YouTube con caché offline inmediato.
  * Nunca devuelve vacío si hay canciones cacheadas previamente.
  */
-export async function obtenerItemsPlaylistYouTube(
-  playlistIdRaw: string,
-  onFresh?: (items: any[]) => void
-): Promise<any[]> {
-  const plId = playlistIdRaw.replace(/^yt_/, '');
-  const cacheKey = CACHE_YT_ITEMS_PREFIX + plId;
+function refrescarItemsYouTube(plId: string): Promise<{ items: any[]; ok: boolean }> {
+  const enVuelo = itemsEnVuelo.get(plId);
+  if (enVuelo) return enVuelo;
 
-  // 1. Cargar caché previo de inmediato
-  let itemsPrevios: any[] = [];
-  try {
-    const raw = await AsyncStorage.getItem(cacheKey);
-    if (raw) {
-      itemsPrevios = JSON.parse(raw);
-    }
-  } catch {}
-
-  // 2. Ejecutar fetch en segundo plano con renovación transparente de token
-  const fetchPromesa = (async () => {
+  const promesa = (async (): Promise<{ items: any[]; ok: boolean }> => {
+    const cacheKey = CACHE_YT_ITEMS_PREFIX + plId;
+    const itemsPrevios = await (async () => {
+      try {
+        const raw = await AsyncStorage.getItem(cacheKey);
+        const parsed = raw ? JSON.parse(raw) : [];
+        return Array.isArray(parsed) ? parsed : [];
+      } catch {
+        return [];
+      }
+    })();
     try {
       const resp = await ejecutarConTokenYouTube(async (tok) => {
         let all: any[] = [];
         let pageToken = '';
-        let lastError: any = null;
-        let lastStatus = 200;
-
         do {
           const url = `https://www.googleapis.com/youtube/v3/playlistItems?part=snippet&playlistId=${plId}&maxResults=50${
             pageToken ? '&pageToken=' + pageToken : ''
           }`;
-          const r = await fetch(url, { headers: { Authorization: 'Bearer ' + tok } });
-          lastStatus = r.status;
-          const json = await r.json();
-
-          if (json.error) {
-            lastError = json.error;
-            break;
-          }
+          const { status, json } = await ytGet(url, tok);
+          if (json.error) return { status, error: json.error };
 
           const items = (json.items || []).map((it: any) => ({
             id: it.snippet?.resourceId?.videoId || it.id,
@@ -727,13 +788,9 @@ export async function obtenerItemsPlaylistYouTube(
             duration: 0,
           }));
 
-          all = [...all, ...items];
+          all = all.concat(items);
           pageToken = json.nextPageToken || '';
         } while (pageToken);
-
-        if (lastError && all.length === 0) {
-          return { status: lastStatus, error: lastError };
-        }
 
         return { data: all, status: 200 };
       });
@@ -750,14 +807,53 @@ export async function obtenerItemsPlaylistYouTube(
           }
         }
         AsyncStorage.setItem(cacheKey, JSON.stringify(merged)).catch(() => {});
-        if (onFresh) onFresh(merged);
-        return merged;
+        itemsFrescosHasta.set(plId, Date.now() + YT_TTL_MS);
+        return { items: merged, ok: true };
       }
+      console.warn('[youtubeAuth] Lista YT sin cargar:', resp.status, resp.error?.message);
     } catch (e) {
       console.warn('[youtubeAuth] Error al actualizar items de lista YT:', e);
     }
+    return { items: itemsPrevios, ok: false };
+  })().finally(() => {
+    itemsEnVuelo.delete(plId);
+  });
+
+  itemsEnVuelo.set(plId, promesa);
+  return promesa;
+}
+
+/**
+ * Carga los items de una lista de YouTube con caché offline inmediato.
+ * Nunca devuelve vacío si hay canciones cacheadas previamente.
+ * Llamadas concurrentes para la misma lista comparten una sola petición.
+ */
+export async function obtenerItemsPlaylistYouTube(
+  playlistIdRaw: string,
+  onFresh?: (items: any[]) => void,
+  opts?: { force?: boolean }
+): Promise<any[]> {
+  const plId = playlistIdRaw.replace(/^yt_/, '');
+  const cacheKey = CACHE_YT_ITEMS_PREFIX + plId;
+
+  // 1. Cargar caché previo de inmediato
+  let itemsPrevios: any[] = [];
+  try {
+    const raw = await AsyncStorage.getItem(cacheKey);
+    if (raw) {
+      itemsPrevios = JSON.parse(raw);
+    }
+  } catch {}
+
+  if (!opts?.force && itemsPrevios.length > 0 && Date.now() < (itemsFrescosHasta.get(plId) ?? 0)) {
     return itemsPrevios;
-  })();
+  }
+
+  // 2. Fetch en segundo plano con renovación transparente de token
+  const fetchPromesa = refrescarItemsYouTube(plId).then((res) => {
+    if (res.ok && onFresh) onFresh(res.items);
+    return res.items;
+  });
 
   if (itemsPrevios && itemsPrevios.length > 0) {
     fetchPromesa.catch(() => {});

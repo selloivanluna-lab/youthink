@@ -28,7 +28,7 @@ const NativeWebView: any =
 import { NATIVE_AUDIO, useNativeAudio } from '../lib/nativeAudio';
 import QpAudio from '../../modules/qp-audio/src/QpAudioModule';
 import { buscarLyrics, traducirLyrics, LyricsData } from '../lib/lyrics';
-import { getPlaylists, getLocalPlaylists, createPlaylist, addToPlaylist, getPlaylistItems, removeFromPlaylist, updatePlaylist, deletePlaylist, guardarPlaylistCompleta, Playlist, PlaylistItem } from '../lib/playlists';
+import { getPlaylists, getPlaylistsLocalesRapido, getLocalPlaylists, createPlaylist, addToPlaylist, getPlaylistItems, removeFromPlaylist, updatePlaylist, deletePlaylist, guardarPlaylistCompleta, Playlist, PlaylistItem } from '../lib/playlists';
 import {
   obtenerListasYouTube,
   agregarItemAPlaylistYouTube,
@@ -208,6 +208,7 @@ export default function Buscar() {
   }, []);
   const [nextPage, setNextPage] = useState<string | null>(null);
   const searchReqRef = useRef(0);
+  const searchAbortRef = useRef<AbortController | null>(null);
   const [recomendaciones, setRecomendaciones] = useState<YtResult[]>([]);
   const [cargandoRecomendaciones, setCargandoRecomendaciones] = useState(false);
   const [historial, setHistorial] = useState<YtResult[]>([]);
@@ -2052,6 +2053,10 @@ async function buscar(tipo?: 'all' | 'videos' | 'songs' | 'playlists', mas = fal
     const t = tipo || searchType;
     if (mas && (!nextPage || loadingMore || loading)) return;
     const reqId = ++searchReqRef.current;
+    // Cancela la búsqueda anterior en vuelo (tipear/cambiar filtro rápido no deja peticiones colgadas)
+    searchAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    searchAbortRef.current = ctrl;
     if (mas) {
       setLoadingMore(true);
     } else {
@@ -2061,7 +2066,7 @@ async function buscar(tipo?: 'all' | 'videos' | 'songs' | 'playlists', mas = fal
     }
     setError(null);
     try {
-      const data = await api.search(q, mas ? 20 : 30, t, mas ? nextPage : null);
+      const data = await api.search(q, mas ? 20 : 30, t, mas ? nextPage : null, ctrl.signal);
       if (reqId !== searchReqRef.current) return;
       const nuevos = data.results || [];
       if (mas) {
@@ -2865,7 +2870,12 @@ async function buscar(tipo?: 'all' | 'videos' | 'songs' | 'playlists', mas = fal
 
     try {
       let audioUrl: string;
+      let dlHeaders: Record<string, string> | undefined;
       const esCrew = (actual as any).source === 'crew' || !!(actual as any).audio_url || actual.url?.includes('r2.cloudflarestorage.com');
+      // URL absoluta y autenticada (?token=) del proxy del server. El endpoint
+      // /api/audio devuelve una ruta relativa sin token: no sirve para descargar.
+      const urlServidor = () =>
+        api.audioClipUrl(actual.id) + `&dl=1&nombre=${encodeURIComponent(filename)}`;
 
       if (esCrew) {
         audioUrl = (actual as any).audio_url || actual.url;
@@ -2876,23 +2886,23 @@ async function buscar(tipo?: 'all' | 'videos' | 'songs' | 'playlists', mas = fal
           const r: any = await QpAudio.resolveAudio(actual.id);
           if (r && r.url) {
             audioUrl = r.url;
+            // YouTube liga la URL al User-Agent con el que se resolvió (el mismo que usa el player nativo).
+            dlHeaders = r.userAgent ? { 'User-Agent': r.userAgent } : undefined;
           } else {
-            const res = await api.previewAudio(actual.id);
-            audioUrl = res.audio;
+            await api.previewAudio(actual.id);
+            audioUrl = urlServidor();
           }
         } catch {
-          const res = await api.previewAudio(actual.id);
-          audioUrl = res.audio;
+          await api.previewAudio(actual.id);
+          audioUrl = urlServidor();
         }
       } else if (Platform.OS === 'web') {
         // Web / Computadora: disparar descarga directa al navegador para que muestre el diálogo de Guardar Como
         setDownloadProgress(30);
-        audioUrl =
-          api.audioClipUrl(actual.id) +
-          `&dl=1&nombre=${encodeURIComponent(filename)}`;
+        audioUrl = urlServidor();
       } else {
-        const res = await api.previewAudio(actual.id);
-        audioUrl = res.audio;
+        await api.previewAudio(actual.id);
+        audioUrl = urlServidor();
       }
 
       await downloadFile(
@@ -2907,6 +2917,7 @@ async function buscar(tipo?: 'all' | 'videos' | 'songs' | 'playlists', mas = fal
           duration: actual.duration,
         },
         (p) => setDownloadProgress(Math.round(p * 100)),
+        dlHeaders,
       );
 
       setDownloadDone(true);
@@ -2939,48 +2950,51 @@ async function buscar(tipo?: 'all' | 'videos' | 'songs' | 'playlists', mas = fal
       })
       .catch(() => {});
 
-    // 1. Mostrar de inmediato usando getPlaylists() que ya filtra tombstones
+    // Primeras listas en pantalla (YouTube en caché + locales), sin esperar a la red
+    const combinar = (yt: Playlist[], locales: Playlist[]): Playlist[] => {
+      const ids = new Set(yt.map((p) => p.id));
+      return [...yt, ...locales.filter((l) => !ids.has(l.id))];
+    };
+    let localesActuales: Playlist[] = [];
     try {
-      const locales = await getPlaylists(); // filtra eliminadas
+      const locales = await getPlaylistsLocalesRapido();
+      localesActuales = locales;
       let cachedYT: Playlist[] = [];
       try {
         const rawYT = await AsyncStorage.getItem('qp_cache_yt_playlists');
         if (rawYT) cachedYT = JSON.parse(rawYT);
       } catch (_) {}
-      const inmediatas = [...cachedYT, ...locales.filter((l) => !cachedYT.some((y) => y.id === l.id))];
+      const inmediatas = combinar(cachedYT, locales);
       if (inmediatas.length > 0) {
         setPlaylists(inmediatas);
         setCargandoPlaylists(false);
       }
     } catch (_) {}
 
-    // 2. En segundo plano refrescar listas de Supabase y de YouTube
+    // Supabase y YouTube en paralelo; si YouTube devuelve caché y refresca en segundo plano, onFresh actualiza la lista
     try {
+      const ytPromise = obtenerListasYouTube((frescas) => {
+        setPlaylists(combinar(frescas as Playlist[], localesActuales));
+      }).catch((e) => {
+        console.warn('[ModalPlaylists] Error cargando listas de YouTube:', e);
+        return [] as any[];
+      });
+
       let data = await getPlaylists(); // siempre filtra tombstones
+      localesActuales = data;
 
       if (data.length === 0) {
         try {
           await supabase.auth.refreshSession();
           data = await getPlaylists();
+          localesActuales = data;
         } catch (_) {}
       }
 
-      let ytListas: Playlist[] = [];
-      try {
-        const resYt = await obtenerListasYouTube();
-        if (Array.isArray(resYt)) ytListas = resYt;
-      } catch (e) {
-        console.warn('[ModalPlaylists] Error cargando listas de YouTube:', e);
-      }
+      const resYt = await ytPromise;
+      const ytListas: Playlist[] = Array.isArray(resYt) ? resYt : [];
 
-      // Mostrar primero las listas reales de YouTube si existen, luego las locales de YouThink
-      const todas: Playlist[] = [...ytListas];
-      const ids = new Set(todas.map((p) => p.id));
-      data.forEach((loc) => {
-        if (!ids.has(loc.id)) todas.push(loc);
-      });
-
-      setPlaylists(todas);
+      setPlaylists(combinar(ytListas, data));
     } catch (e) {
       // Fallback: usar getPlaylists() local que filtra tombstones
       try {
@@ -3166,8 +3180,7 @@ async function buscar(tipo?: 'all' | 'videos' | 'songs' | 'playlists', mas = fal
     setLoadingManagingItems(true);
     try {
       if (playlist.id.startsWith('yt_')) {
-        const raw = await obtenerItemsPlaylistYouTube(playlist.id);
-        const formateados: PlaylistItem[] = (raw || []).map((it: any) => ({
+        const formatear = (lista: any[]): PlaylistItem[] => (lista || []).map((it: any) => ({
           id: it.id || it.yt_id || String(Math.random()),
           playlist_id: playlist.id,
           yt_id: (it.id || it.yt_id || '').trim(),
@@ -3177,7 +3190,10 @@ async function buscar(tipo?: 'all' | 'videos' | 'songs' | 'playlists', mas = fal
           duration: it.duration || 0,
           added_at: it.added_at || new Date().toISOString(),
         }));
-        setManagingItems(formateados);
+        const raw = await obtenerItemsPlaylistYouTube(playlist.id, (frescos) => {
+          setManagingItems(formatear(frescos));
+        });
+        setManagingItems(formatear(raw));
       } else {
         const items = await getPlaylistItems(playlist.id, { force: true });
         setManagingItems(items);

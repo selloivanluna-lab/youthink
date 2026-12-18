@@ -43,18 +43,27 @@ function authHeaders(): Record<string, string> {
   };
 }
 
-async function getJson<T>(path: string, timeoutMs = 15000): Promise<T> {
+async function getJson<T>(path: string, timeoutMs = 15000, extSignal?: AbortSignal): Promise<T> {
   const ctrl = new AbortController();
   const t = setTimeout(() => ctrl.abort(), timeoutMs);
+  const cancelarExt = () => ctrl.abort();
+  extSignal?.addEventListener('abort', cancelarExt);
   try {
     let r: Response;
     try {
       r = await fetch(API_URL + path, { headers: authHeaders(), signal: ctrl.signal, cache: 'no-store' });
-    } catch (e: any) { throw friendlyNetError(e); }
+    } catch (e: any) { throw friendlyNetError(e, !!extSignal?.aborted); }
     const data = await r.json().catch(() => ({}));
-    if (!r.ok) throw new Error((data as any)?.error || 'HTTP ' + r.status);
+    if (!r.ok) {
+      const err: any = new Error((data as any)?.error || 'HTTP ' + r.status);
+      err.status = r.status;
+      throw err;
+    }
     return data as T;
-  } finally { clearTimeout(t); }
+  } finally {
+    clearTimeout(t);
+    extSignal?.removeEventListener('abort', cancelarExt);
+  }
 }
 
 async function postJson<T>(path: string, body: unknown, timeoutMs = 15000): Promise<T> {
@@ -74,11 +83,26 @@ async function postJson<T>(path: string, body: unknown, timeoutMs = 15000): Prom
 }
 
 // Traduce timeouts y fallos de red a mensajes claros (evita "signal is aborted without reason").
-function friendlyNetError(e: any): Error {
+function friendlyNetError(e: any, cancelado = false): Error {
+  if (cancelado) {
+    const err = new Error('Búsqueda cancelada');
+    err.name = 'AbortError';
+    return err;
+  }
   if (e?.name === 'AbortError') {
-    return new Error('El servidor tardó demasiado (puede estar despertando). Esperá unos segundos y reintentá.');
+    const err = new Error('El servidor tardó demasiado (puede estar despertando). Esperá unos segundos y reintentá.');
+    err.name = 'TimeoutError';
+    return err;
   }
   return new Error('No se pudo conectar con el servidor. Revisá tu conexión e intentá de nuevo.');
+}
+
+// Solo reintenta fallos transitorios: red caída, 429 y 5xx (cold start del server).
+// No reintenta timeouts (duplicarían la espera), cancelaciones ni errores 4xx.
+function esReintentable(e: any): boolean {
+  if (e?.name === 'AbortError' || e?.name === 'TimeoutError') return false;
+  if (typeof e?.status === 'number') return e.status === 429 || e.status >= 500;
+  return true;
 }
 
 // Reintenta con backoff progresivo. Útil para cold starts del server Fly (~3-4s de arranque).
@@ -87,8 +111,7 @@ async function withRetry<T>(fn: () => Promise<T>, tries = 3, baseMs = 1500): Pro
   for (let i = 0; i < tries; i++) {
     try { return await fn(); } catch (e: any) {
       lastErr = e;
-      // No reintentar si fue un abort intencional (timeout)
-      if (e?.name === 'AbortError' && i === tries - 1) throw lastErr;
+      if (!esReintentable(e) || i === tries - 1) throw lastErr;
       await new Promise((r) => setTimeout(r, baseMs * (i + 1))); // 1.5s, 3s, 4.5s
     }
   }
@@ -112,13 +135,14 @@ export type CrewTrack = {
 export const api = {
   health: () => getJson<{ ok: boolean; ytdlp: boolean; ffmpeg: boolean; deno: boolean }>('/api/health', 8000),
 
-  search: (q: string, n = 20, type: 'all' | 'videos' | 'songs' | 'playlists' = 'all', ct?: string | null) =>
+  search: (q: string, n = 20, type: 'all' | 'videos' | 'songs' | 'playlists' = 'all', ct?: string | null, signal?: AbortSignal) =>
     withRetry(() =>
       getJson<YtSearchResponse>(
         `/api/ytsearch?q=${encodeURIComponent(q)}&n=${n}&type=${encodeURIComponent(type)}${
           ct ? `&ct=${encodeURIComponent(ct)}` : ''
         }`,
-        22000
+        22000,
+        signal
       ), 2, 1500
     ),
 

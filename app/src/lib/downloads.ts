@@ -81,6 +81,7 @@ export async function downloadFile(
   filename: string,
   meta: Omit<DownloadedTrack, 'localPath' | 'downloadedAt' | 'fileSize'>,
   onProgress?: (progress: number) => void,
+  headers?: Record<string, string>,
 ): Promise<string> {
   if (Platform.OS === 'web') {
     onProgress?.(0.3);
@@ -149,10 +150,21 @@ export async function downloadFile(
       }
     : undefined;
 
-  const downloadResumable = FS.createDownloadResumable(url, localPath, {}, callback);
+  const downloadResumable = FS.createDownloadResumable(url, localPath, { headers: headers ?? {} }, callback);
   const result = await downloadResumable.downloadAsync();
 
   if (!result?.uri) throw new Error('Download failed — no URI returned');
+
+  // expo-file-system no lanza error ante HTTP 4xx/5xx: guarda el cuerpo de la respuesta
+  // como si fuera el audio. Lo detectamos acá para no registrar un archivo corrupto.
+  if (result.status >= 400) {
+    try { await FS.deleteAsync(result.uri, { idempotent: true }); } catch {}
+    throw new Error(
+      result.status === 403 || result.status === 410
+        ? 'YouTube rechazó la descarga (HTTP ' + result.status + '). El enlace venció o está bloqueado; probá de nuevo.'
+        : 'No se pudo descargar el archivo (HTTP ' + result.status + ').',
+    );
+  }
 
   const info = await FS.getInfoAsync(result.uri);
 

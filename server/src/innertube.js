@@ -459,6 +459,30 @@ function findContinuation(json) {
   return walk(contents, 0);
 }
 
+// Token de continuación para browse (listas): aparece como continuationItemRenderer
+// en la primera página o dentro de onResponseReceivedActions en las siguientes.
+function findBrowseContinuation(json) {
+  let found = null;
+  const walk = (node, depth) => {
+    if (found || !node || typeof node !== 'object' || depth > 30) return;
+    if (Array.isArray(node)) {
+      for (const n of node) walk(n, depth + 1);
+      return;
+    }
+    const cir = node.continuationItemRenderer;
+    if (cir) {
+      found =
+        cir?.continuationEndpoint?.continuationCommand?.token ||
+        cir?.button?.buttonRenderer?.command?.continuationCommand?.token ||
+        null;
+      if (found) return;
+    }
+    for (const k of Object.keys(node)) walk(node[k], depth + 1);
+  };
+  walk(json, 0);
+  return found;
+}
+
 async function requestPage(query, continuation, params, clientName, clientVersion, key) {
   const client = {
     clientName,
@@ -684,9 +708,25 @@ async function runContinue(token, limit) {
 }
 
 // API con callback (compatible con el resto del server).
+// Caché corto de búsquedas: repetir o re-filtrar la misma consulta no vuelve a pegarle a YouTube.
+const searchCache = new Map();
+const SEARCH_CACHE_TTL = 5 * 60 * 1000;
+const SEARCH_CACHE_MAX = 200;
+
 function search(query, limit = 15, type = 'all', cb) {
+  const key = [type, limit, String(query || '').trim().toLowerCase()].join('|');
+  const hit = searchCache.get(key);
+  if (hit && Date.now() - hit.at < SEARCH_CACHE_TTL) {
+    return cb(null, hit.results.slice(), hit.next);
+  }
   runSearch(query, limit, type)
-    .then((r) => cb(null, r.results, r.continuation || null))
+    .then((r) => {
+      if (r.results.length > 0) {
+        if (searchCache.size >= SEARCH_CACHE_MAX) searchCache.delete(searchCache.keys().next().value);
+        searchCache.set(key, { at: Date.now(), results: r.results.slice(), next: r.continuation || null });
+      }
+      cb(null, r.results, r.continuation || null);
+    })
     .catch((e) => cb(e));
 }
 
@@ -720,6 +760,7 @@ async function fetchPlaylist(playlistId) {
   const json = await postJson('www.youtube.com', '/youtubei/v1/browse' + qs, payload);
 
   const tracks = [];
+  const inicio = Date.now();
   const seen = new Set();
   let playlistTitle =
     json?.metadata?.playlistMetadataRenderer?.title ||
@@ -818,6 +859,23 @@ async function fetchPlaylist(playlistId) {
   }
 
   walk(json);
+
+  // YouTube entrega ~100 temas por página: sin seguir la continuación, las listas largas quedaban truncadas.
+  // Tope de páginas y de tiempo para no superar el timeout del cliente (25 s); se devuelve lo cargado.
+  let token = findBrowseContinuation(json);
+  for (let pagina = 1; token && pagina < 30 && Date.now() - inicio < 15000; pagina++) {
+    let siguiente;
+    try {
+      siguiente = await postJson('www.youtube.com', '/youtubei/v1/browse' + qs, { context: payload.context, continuation: token });
+    } catch (_) {
+      break;
+    }
+    const antes = tracks.length;
+    walk(siguiente);
+    token = findBrowseContinuation(siguiente);
+    if (tracks.length === antes) break;
+  }
+
   return {
     id: rawId,
     title: playlistTitle || 'Lista de reproducción',
