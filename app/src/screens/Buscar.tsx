@@ -28,6 +28,7 @@ const NativeWebView: any =
 import { NATIVE_AUDIO, useNativeAudio } from '../lib/nativeAudio';
 import QpAudio from '../../modules/qp-audio/src/QpAudioModule';
 import { buscarLyrics, traducirLyrics, diagnosticoLyrics, LyricsData } from '../lib/lyrics';
+import LetraWebView from '../components/LetraWebView';
 import { getPlaylists, getPlaylistsLocalesRapido, getLocalPlaylists, createPlaylist, addToPlaylist, getPlaylistItems, removeFromPlaylist, updatePlaylist, deletePlaylist, guardarPlaylistCompleta, Playlist, PlaylistItem } from '../lib/playlists';
 import {
   obtenerListasYouTube,
@@ -626,6 +627,7 @@ export default function Buscar() {
   const [lyricsData, setLyricsData] = useState<LyricsData | null>(null);
   const [cargandoLyrics, setCargandoLyrics] = useState(false);
   const [diagLyrics, setDiagLyrics] = useState<string[]>([]);
+  const [letraWv, setLetraWv] = useState<YtResult | null>(null);
   const [traduciendoLyrics, setTraduciendoLyrics] = useState(false);
   const [modoLetra, setModoLetra] = useState<ModoLetra>('original');
   const [autoScrollLyrics, setAutoScrollLyrics] = useState(true);
@@ -2137,8 +2139,16 @@ async function buscar(tipo?: 'all' | 'videos' | 'songs' | 'playlists', mas = fal
   async function cargarLyrics(item: YtResult) {
     setCargandoLyrics(true);
     setLyricsData(null);
+    let delegadoAWv = false;
     try {
       const data = await buscarLyrics(item.id, item.title, item.channel, item.duration);
+      if (!data && Platform.OS !== 'web') {
+        // Última vía: WebView oculto que abre Genius como navegador real y lee la letra
+        setDiagLyrics(diagnosticoLyrics());
+        setLetraWv(item);
+        delegadoAWv = true;
+        return;
+      }
       setLyricsData(data);
       setDiagLyrics(data ? [] : diagnosticoLyrics());
       if (data && (modoLetra === 'traducida' || modoLetra === 'bilingue')) {
@@ -2147,8 +2157,32 @@ async function buscar(tipo?: 'all' | 'videos' | 'songs' | 'playlists', mas = fal
     } catch (e) {
       setLyricsData(null);
     } finally {
-      setCargandoLyrics(false);
+      if (!delegadoAWv) setCargandoLyrics(false);
     }
+  }
+
+  // Letra obtenida por el WebView oculto de Genius
+  function onLetraWv(texto: string, info: { titulo: string; url: string }) {
+    const lines = texto
+      .split(/\r?\n/)
+      .map((t) => t.trim())
+      .filter(Boolean)
+      .map((text, idx) => ({ time: idx * 4.5, text }));
+    const data: LyricsData = {
+      id: letraWv?.id || actual?.id || '',
+      title: info.titulo || letraWv?.title || '',
+      artist: letraWv?.channel || '',
+      synced: false,
+      lines,
+      plain: texto,
+    };
+    setLyricsData(data);
+    setDiagLyrics([]);
+    if (data.id) AsyncStorage.setItem(`qp_lyrics_v3_${data.id}`, JSON.stringify(data)).catch(() => {});
+  }
+
+  function onErrorWv(motivo: string) {
+    setDiagLyrics((prev) => [...prev, 'WebView Genius: ' + motivo]);
   }
 
   async function ejecutarTraduccion(id: string, lines: any[]) {
@@ -4988,6 +5022,17 @@ Contá algo interesante: curiosidades del artista, contexto del álbum, hito his
           </Pressable>
         </Pressable>
       </Modal>
+
+      {/* WebView oculto para leer la letra de Genius (Android/iOS) */}
+      {letraWv ? (
+        <LetraWebView
+          titulo={letraWv.title}
+          artista={letraWv.channel || ''}
+          onLetra={onLetraWv}
+          onError={onErrorWv}
+          onCerrar={() => { setLetraWv(null); setCargandoLyrics(false); }}
+        />
+      ) : null}
 
       {/* Modal de Letras (Lyrics) en tiempo real con traducción */}
       <Modal visible={lyricsOpen} animationType="slide" onRequestClose={() => setLyricsOpen(false)} statusBarTranslucent>
