@@ -615,17 +615,31 @@ function letraDesdeHtml(html) {
     .join('\n');
 }
 
+// Genius bloquea el fetch de Node (huella TLS): se pide con curl del sistema (está en la imagen Docker)
+function curlGet(url, headers = {}) {
+  return new Promise((resolve, reject) => {
+    const args = ['-sL', '--max-time', '12', '--compressed', '-w', '\n__HTTP__%{http_code}'];
+    for (const [k, v] of Object.entries(headers)) args.push('-H', `${k}: ${v}`);
+    args.push(url);
+    cp.execFile('curl', args, { maxBuffer: 8 * 1024 * 1024 }, (err, stdout) => {
+      if (err && !stdout) return reject(err);
+      const i = stdout.lastIndexOf('\n__HTTP__');
+      const status = i >= 0 ? parseInt(stdout.slice(i + 9), 10) : 0;
+      resolve({ status, body: i >= 0 ? stdout.slice(0, i) : stdout });
+    });
+  });
+}
+
 async function buscarLetraGenius(title, artist) {
   const key = (artist + '|' + title).toLowerCase();
   if (LETRA_CACHE.has(key)) return LETRA_CACHE.get(key);
   const norm = (x) => (x || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
   const q = encodeURIComponent(`${artist} ${title}`.trim());
-  const sr = await fetch(`https://genius.com/api/search/multi?per_page=5&q=${q}`, {
-    headers: { 'User-Agent': UA_NAVEGADOR, 'Accept-Language': 'es,en;q=0.8' },
-    signal: AbortSignal.timeout(10000),
+  const sr = await curlGet(`https://genius.com/api/search/multi?per_page=5&q=${q}`, {
+    'User-Agent': UA_NAVEGADOR, 'Accept': 'application/json, text/plain, */*', 'Accept-Language': 'es,en;q=0.8',
   });
-  if (!sr.ok) return null;
-  const sj = await sr.json();
+  if (sr.status !== 200) throw new Error('genius_busqueda_http_' + sr.status);
+  const sj = JSON.parse(sr.body);
   const resultados = (sj?.response?.sections || [])
     .filter((s) => s.type === 'song')
     .flatMap((s) => s.hits || [])
@@ -636,14 +650,13 @@ async function buscarLetraGenius(title, artist) {
   const puntaje = (r) => (aNorm && norm(r.primary_artist?.name).includes(aNorm) ? 2 : 0)
     + palabras.filter((w) => norm(r.full_title || r.title).includes(w)).length;
   const mejor = resultados.map((r) => ({ r, s: puntaje(r) })).sort((a, b) => b.s - a.s)[0];
-  if (!mejor || mejor.s === 0) return null;
-  const pr = await fetch(mejor.r.url, {
-    headers: { 'User-Agent': UA_NAVEGADOR, 'Accept-Language': 'es,en;q=0.8' },
-    signal: AbortSignal.timeout(10000),
+  if (!mejor || mejor.s === 0) throw new Error('sin_coincidencia_resultados_' + resultados.length);
+  const pr = await curlGet(mejor.r.url, {
+    'User-Agent': UA_NAVEGADOR, 'Accept': 'text/html,application/xhtml+xml', 'Accept-Language': 'es,en;q=0.8',
   });
-  if (!pr.ok) return null;
-  const lyrics = letraDesdeHtml(await pr.text());
-  if (!lyrics) return null;
+  if (pr.status !== 200) throw new Error('genius_pagina_http_' + pr.status);
+  const lyrics = letraDesdeHtml(pr.body);
+  if (!lyrics) throw new Error('pagina_sin_letra');
   const data = { title: mejor.r.title, artist: mejor.r.primary_artist?.name || artist, url: mejor.r.url, lyrics };
   LETRA_CACHE.set(key, data);
   if (LETRA_CACHE.size > 300) LETRA_CACHE.delete(LETRA_CACHE.keys().next().value);
@@ -681,10 +694,11 @@ const server = http.createServer(async (req, res) => {
     if (!title) { respond(res, 400, { ok: false, error: 'falta_title' }); return; }
     try {
       const data = await buscarLetraGenius(title, artist);
-      if (!data) { respond(res, 404, { ok: false, error: 'letra_no_encontrada' }); return; }
       respond(res, 200, { ok: true, ...data });
     } catch (e) {
-      respond(res, 502, { ok: false, error: 'genius_error' });
+      const motivo = String(e && e.message || e);
+      const noEncontrada = /^sin_coincidencia|^pagina_sin_letra/.test(motivo);
+      respond(res, noEncontrada ? 404 : 502, { ok: false, error: noEncontrada ? 'letra_no_encontrada' : 'genius_error', motivo });
     }
     return;
   }
