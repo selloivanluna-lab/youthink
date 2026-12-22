@@ -379,8 +379,8 @@ export default function Buscar() {
     try {
       const d = JSON.parse(ev?.nativeEvent?.data || '{}');
       if (d && d.__qpErr != null) {
-        // Error de YouTube detectado (101, 150, 152, 153, etc.) -> avanzar
-        setTimeout(() => avanzarPorFin(), 1200);
+        // Error de YouTube detectado (101, 150, 152, 153, etc.): recargar y, si falla, avanzar
+        manejarFalloPista('error de YouTube ' + String(d.__qpErr));
         return;
       }
       if (!d || d.__qp !== 1) return;
@@ -432,6 +432,8 @@ export default function Buscar() {
   // Solo las colas generadas automáticamente (radio / recomendados) se extienden
   // solas. Una lista del usuario debe respetarse tal cual.
   const autoExtenderRef = useRef(false);
+  // Canción suelta de una búsqueda: al terminar, arranca una radio desde ella
+  const radioAlTerminarRef = useRef(false);
   const [repeat, setRepeat] = useState<Repeat>('off');
   const repeatRef = useRef<Repeat>('off');
   const [crossover, setCrossover] = useState(true);
@@ -793,6 +795,32 @@ export default function Buscar() {
     siguienteRef.current(true);
   }
 
+  // Fallo al reproducir: primero recarga la pista a los 5 s; si vuelve a fallar, pasa a la siguiente.
+  const falloRef = useRef<{ id: string; intentos: number; pendiente: boolean }>({ id: '', intentos: 0, pendiente: false });
+  const manejarFalloRef = useRef<(motivo: string, trackId?: string) => void>(() => {});
+  function manejarFalloPista(motivo: string, trackId?: string) {
+    const id = String(trackId || currentTrackIdRef.current || '').trim();
+    if (!id || id !== currentTrackIdRef.current) return;
+    const f = falloRef.current;
+    if (f.pendiente) return; // ya hay una recarga en curso para esta pista
+    if (f.id === id && f.intentos >= 1) {
+      falloRef.current = { id: '', intentos: 0, pendiente: false };
+      setError(`No se pudo reproducir (${motivo}). Pasando a la siguiente…`);
+      setTimeout(() => avanzarPorFin(id), 800);
+      return;
+    }
+    falloRef.current = { id, intentos: 1, pendiente: true };
+    setError(`No se pudo reproducir (${motivo}). Recargando en 5 s…`);
+    setTimeout(() => {
+      falloRef.current = { ...falloRef.current, pendiente: false };
+      if (currentTrackIdRef.current !== id || !actualRef.current) return;
+      setError(null);
+      aplicar(actualRef.current, audioRef.current, idxRef.current, true);
+    }, 5000);
+  }
+
+  manejarFalloRef.current = manejarFalloPista;
+
   // Reinicia la canción actual desde 0 (para "Repetir 1").
   function reiniciarActual() {
     setPos(0);
@@ -897,33 +925,7 @@ export default function Buscar() {
         setNativeBuffering(Boolean(st.buffering));
         setNativeResolving(Boolean(st.resolving));
         if (st.error) {
-          // Auto-retry hasta 3 veces en errores de source/stream (URLs de YouTube expiran rápido)
-          const isSourceError = /source|http|403|stream|failed to load/i.test(st.error);
-          if (isSourceError && sourceRetryRef.current < 3 && actualRetryRef.current) {
-            sourceRetryRef.current += 1;
-            const itemToRetry = actualRetryRef.current;
-            const retryN = sourceRetryRef.current;
-            if (sourceRetryTimerRef.current) clearTimeout(sourceRetryTimerRef.current);
-            sourceRetryTimerRef.current = setTimeout(async () => {
-              try {
-                const retryPos = posRef.current > 0 ? posRef.current : 0;
-                await native.play(itemToRetry.id, itemToRetry.title, itemToRetry.channel || '', itemToRetry.thumb || '', retryPos);
-              } catch (_) {}
-            }, 800 * retryN); // backoff: 800ms, 1600ms, 2400ms
-          } else {
-            setError(st.error);
-            // Si el reproductor nativo no puede con este tema, seguimos con el
-            // embed de YouTube en el WebView solo si el usuario sigue en esta pista.
-            const tr = actualRetryRef.current;
-            if (tr && !tvRef.current && tr.id === currentTrackIdRef.current) {
-              if (fallbackWebViewTimerRef.current) clearTimeout(fallbackWebViewTimerRef.current);
-              fallbackWebViewTimerRef.current = setTimeout(() => {
-                if (tr.id === currentTrackIdRef.current) {
-                  try { usarWebView(tr); } catch (_) {}
-                }
-              }, 600);
-            }
-          }
+          manejarFalloRef.current(String(st.error).slice(0, 80));
         }
         // Fin natural de la pista: NO adelantamos por "crossover" (cortaba el
         // último segundo). ExoPlayer avisa `ended` cuando termina de verdad.
@@ -1591,7 +1593,7 @@ export default function Buscar() {
       if (e?.status === 'error') {
         const msg = String(e?.error?.message || e?.error || e?.message || '');
         if (/abort/i.test(msg)) return; // clip reemplazado / carga cancelada: no es error real
-        setError(msg || 'Error del reproductor');
+        manejarFalloRef.current(msg || 'error del reproductor');
       } else if (e?.status === 'readyToPlay') setDur(player.duration || 0);
     });
     return () => { try { subP.remove(); subE.remove(); subErr.remove(); } catch (e) {} };
@@ -1739,6 +1741,21 @@ export default function Buscar() {
     } catch (_) {}
   }
 
+  // Handshake con el iframe de YouTube: sin "listening" el widget no envía infoDelivery
+  // (posición y duración), y la barra de progreso se queda en 0:00.
+  function saludarIframeYt() {
+    if (Platform.OS !== 'web') return;
+    const el = (globalThis as any).document?.getElementById('yt-player-iframe') as HTMLIFrameElement | null;
+    if (!el?.contentWindow) return;
+    const post = (obj: any) => {
+      try { el.contentWindow?.postMessage(JSON.stringify(obj), '*'); } catch (_) {}
+    };
+    post({ event: 'listening', id: 'yt-player-iframe', channel: 'widget' });
+    post({ event: 'command', func: 'addEventListener', args: ['onReady'] });
+    post({ event: 'command', func: 'addEventListener', args: ['onStateChange'] });
+    post({ event: 'command', func: 'addEventListener', args: ['onError'] });
+  }
+
   // Escuchar eventos de la API IFrame de YouTube en Web para sincronización exacta y unMute automático
   useEffect(() => {
     if (Platform.OS !== 'web' || typeof window === 'undefined') return;
@@ -1858,10 +1875,7 @@ export default function Buscar() {
           const errCode = Number(data.info ?? data.data);
           console.warn('[YouTube Player Error]', errCode);
           if (errCode === 101 || errCode === 150 || errCode === 153 || errCode === 100 || errCode === 2 || errCode === 5) {
-            setError(`Tema bloqueado para reproducción embebida en YouTube (Error ${errCode}). Pasando al siguiente…`);
-            setTimeout(() => {
-              avanzarPorFin(msgVideoId);
-            }, 1200);
+            manejarFalloRef.current(`error ${errCode} de YouTube`, msgVideoId);
           }
         }
       } catch (_) {}
@@ -1932,15 +1946,18 @@ export default function Buscar() {
         pendingSeekRef.current = null;
       }
     };
+    const onErr = () => manejarFalloRef.current('error del video');
     el.addEventListener('play', onPlay);
     el.addEventListener('pause', onPause);
     el.addEventListener('ended', onEnded);
+    el.addEventListener('error', onErr);
     el.addEventListener('loadedmetadata', applyPendingSeek);
     el.addEventListener('canplay', applyPendingSeek);
     return () => {
       el.removeEventListener('play', onPlay);
       el.removeEventListener('pause', onPause);
       el.removeEventListener('ended', onEnded);
+      el.removeEventListener('error', onErr);
       el.removeEventListener('loadedmetadata', applyPendingSeek);
       el.removeEventListener('canplay', applyPendingSeek);
     };
@@ -2424,7 +2441,7 @@ async function buscar(tipo?: 'all' | 'videos' | 'songs' | 'playlists', mas = fal
     }
   }, [versoActivoIdx, lyricsOpen, autoScrollLyrics]);
 
-  function reproducir(lista: YtResult[], idx: number, audio: boolean = audioRef.current, autoExtender = false) {
+  function reproducir(lista: YtResult[], idx: number, audio: boolean = audioRef.current, autoExtender = false, radioAlTerminar = false) {
     if (!lista.length) return;
     const targetItem = lista[idx] || lista[0];
     const esVideoItem = (searchType === 'videos') && audio !== true;
@@ -2432,6 +2449,7 @@ async function buscar(tipo?: 'all' | 'videos' | 'songs' | 'playlists', mas = fal
     unlockWebAudio();
     autoPlayRef.current = true;
     autoExtenderRef.current = autoExtender;
+    radioAlTerminarRef.current = radioAlTerminar;
     setReproduciendo(true);
     let arr = lista; let start = idx;
     if (shuffleRef.current) {
@@ -2441,6 +2459,45 @@ async function buscar(tipo?: 'all' | 'videos' | 'songs' | 'playlists', mas = fal
       arr = [first, ...rest]; start = 0;
     }
     setCola(arr); colaRef.current = arr; aplicar(arr[start], isAudio, start, true, typeof audio === 'boolean');
+  }
+
+  // Radio automática desde la canción que terminó (sin cambiar de pantalla)
+  async function iniciarRadioAlTerminar(track: YtResult) {
+    setIniciandoRadio(true);
+    try {
+      const seed: YtResult = { ...track, kind: 'song' };
+      const { tracks: tracksRadio, nombreEstacion } = await sintonizarRadioInteligente(
+        seed,
+        radioLikedArtists,
+        radioDislikesRef.current,
+        radioDislikedArtistsRef.current
+      );
+      // La canción que ya sonó no vuelve a aparecer
+      const radioSongs = tracksRadio
+        .filter((r) => r.id !== track.id)
+        .map((r) => ({ ...r, kind: 'song' as const }));
+      if (radioSongs.length === 0) {
+        if (usarNativoRef.current) native.pause();
+        else player.pause();
+        setReproduciendo(false);
+        return;
+      }
+      AsyncStorage.setItem('qp_radio_estacion_nombre', nombreEstacion).catch(() => {});
+      setSoloAudio(true);
+      audioRef.current = true;
+      setModo('audio');
+      modoRef.current = 'audio';
+      AsyncStorage.setItem('qp_soloAudio', '1').catch(() => {});
+      reproducir(radioSongs, 0, true, true);
+      AsyncStorage.setItem('qp_radio_cola', JSON.stringify(radioSongs)).catch(() => {});
+    } catch (e) {
+      console.warn('[Radio al terminar]', e);
+      if (usarNativoRef.current) native.pause();
+      else player.pause();
+      setReproduciendo(false);
+    } finally {
+      setIniciandoRadio(false);
+    }
   }
 
   function siguiente(auto?: any) {
@@ -2454,6 +2511,13 @@ async function buscar(tipo?: 'all' | 'videos' | 'songs' | 'playlists', mas = fal
     // Repetir 1: al terminar naturalmente, volvemos a empezar la misma canción.
     if (esFinNatural && repeatRef.current === 'one' && actualRef.current) {
       reiniciarActual();
+      return;
+    }
+
+    // Canción suelta de búsqueda: al terminar, arrancar la radio desde ella
+    if (esFinNatural && radioAlTerminarRef.current && c[i]?.id) {
+      radioAlTerminarRef.current = false;
+      iniciarRadioAlTerminar(c[i]);
       return;
     }
 
@@ -4049,7 +4113,7 @@ Contá algo interesante: curiosidades del artista, contexto del álbum, hito his
 
           return (
           <View style={[s.row, qIdx === index && cola[qIdx]?.id === item.id ? s.rowActiva : null]}>
-            <TvPressable style={{ flexDirection: 'row', alignItems: 'center', gap: 12, flex: 1, padding: 4, borderRadius: 8 }} onPress={() => reproducir(results, index, modoItem)}>
+            <TvPressable style={{ flexDirection: 'row', alignItems: 'center', gap: 12, flex: 1, padding: 4, borderRadius: 8 }} onPress={() => reproducir(results, index, modoItem, false, true)}>
               <View style={{ position: 'relative' }}>
                 <Image source={{ uri: item.thumb }} style={s.thumb} />
                 {item.isAlbumVideo ? (
@@ -4097,7 +4161,7 @@ Contá algo interesante: curiosidades del artista, contexto del álbum, hito his
                   <Text style={{ color: theme.colors.gold, fontSize: 13, fontWeight: '700' }}>➕ Cola</Text>
                 </TvPressable>
               ) : null}
-              <TvPressable onPress={() => reproducir(results, index, modoItem)} style={{ padding: 8, borderRadius: 8 }}>
+              <TvPressable onPress={() => reproducir(results, index, modoItem, false, true)} style={{ padding: 8, borderRadius: 8 }}>
                 <Text style={s.play}>{qIdx === index && cola[qIdx]?.id === item.id ? '🔊' : modoItem ? '🔊' : '▶'}</Text>
               </TvPressable>
             </View>
@@ -4279,6 +4343,7 @@ Contá algo interesante: curiosidades del artista, contexto del álbum, hito his
               {React.createElement('iframe', {
                 id: 'yt-player-iframe',
                 src: mediaUri || '',
+                onLoad: () => { saludarIframeYt(); setTimeout(saludarIframeYt, 1500); },
                 style: { width: '100%', height: '100%', border: 'none' },
                 allow: 'accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share',
                 allowFullScreen: true,
