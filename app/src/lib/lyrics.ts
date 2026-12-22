@@ -1,5 +1,5 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import { API_URL, GEMINI_KEY } from '../config';
+import { GEMINI_KEY } from '../config';
 
 export type LyricLine = {
   time: number; // segundos
@@ -57,7 +57,77 @@ export function parseLrc(lrcText: string): LyricLine[] {
   return lines.sort((a, b) => a.time - b.time);
 }
 
-// Busca letra en múltiples fuentes: LRCLIB (sincronizada), Lyrist/Textyl y Gemini AI como respaldo infalible
+// ── Genius (desde el dispositivo): buscador interno de genius.com + letra de la página ──
+function decodificarEntidadesGenius(s: string): string {
+  return s
+    .replace(/&#x([0-9a-f]+);/gi, (_, h) => String.fromCodePoint(parseInt(h, 16)))
+    .replace(/&#(\d+);/g, (_, n) => String.fromCodePoint(parseInt(n, 10)))
+    .replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&lt;/g, '<').replace(/&gt;/g, '>')
+    .replace(/&amp;/g, '&');
+}
+
+// HTML del <div> que empieza en `pos`, hasta su cierre real (cuenta divs anidados)
+function divCompletoGenius(html: string, pos: number): string {
+  const re = /<\/?div\b[^>]*>/gi;
+  re.lastIndex = pos;
+  let profundidad = 0;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(html))) {
+    if (m[0][1] === '/') {
+      profundidad--;
+      if (profundidad === 0) return html.slice(pos, m.index);
+    } else {
+      profundidad++;
+    }
+  }
+  return html.slice(pos);
+}
+
+export function letraDesdeHtmlGenius(html: string): string {
+  const partes: string[] = [];
+  const re = /<div\b[^>]*data-lyrics-container="true"[^>]*>/gi;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(html))) partes.push(divCompletoGenius(html, m.index));
+  if (!partes.length) return '';
+  const texto = partes.join('\n')
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<\/(p|div)>/gi, '\n')
+    .replace(/<[^>]+>/g, '');
+  return decodificarEntidadesGenius(texto)
+    .split('\n')
+    .map((l) => l.trim())
+    .filter((l) => l && !/^\d+\s*Contributors?\b/i.test(l) && !/\bLyrics$/.test(l))
+    .join('\n');
+}
+
+function normGenius(x: string): string {
+  const s = (x || '').toLowerCase();
+  return typeof s.normalize === 'function' ? s.normalize('NFD').replace(/[\u0300-\u036f]/g, '') : s;
+}
+
+export async function letraDesdeGenius(title: string, artist: string): Promise<string | null> {
+  const q = encodeURIComponent(`${artist} ${title}`.trim());
+  const sr = await fetchConTimeout(`https://genius.com/api/search/multi?per_page=5&q=${q}`, { headers: { Accept: 'application/json' } }, 12000);
+  if (!sr.ok) return null;
+  const sj = await sr.json();
+  const hits: any[] = (sj?.response?.sections || [])
+    .filter((s: any) => s.type === 'song')
+    .flatMap((s: any) => s.hits || [])
+    .map((h: any) => h.result)
+    .filter(Boolean);
+  const aNorm = normGenius(artist);
+  const palabras = normGenius(title).split(/\s+/).filter((w) => w.length > 2);
+  const puntaje = (r: any) => (aNorm && normGenius(r.primary_artist?.name).includes(aNorm) ? 2 : 0)
+    + palabras.filter((w) => normGenius(r.full_title || r.title).includes(w)).length;
+  const mejor = hits.map((r) => ({ r, s: puntaje(r) })).sort((a, b) => b.s - a.s)[0];
+  if (!mejor || mejor.s === 0) return null;
+  const pr = await fetchConTimeout(mejor.r.url, { headers: { Accept: 'text/html' } }, 12000);
+  if (!pr.ok) return null;
+  const letra = letraDesdeHtmlGenius(await pr.text());
+  return letra || null;
+}
+
+// Busca letra en múltiples fuentes: LRCLIB (sincronizada), Lyrist, Genius y Gemini AI como respaldo
 export async function buscarLyrics(videoId: string, videoTitle: string, channel = '', durationSec?: number): Promise<LyricsData | null> {
   const cacheKey = `qp_lyrics_v3_${videoId}`;
   try {
@@ -150,25 +220,17 @@ export async function buscarLyrics(videoId: string, videoTitle: string, channel 
       } catch (_) {}
     }
 
-    // 3b. Genius (vía servidor, que busca en genius.com y lee la letra de la página de la canción)
+    // 3b. Genius: la app busca la canción en genius.com y lee la letra de su página
     if (lines.length === 0) {
       try {
-        const qs = new URLSearchParams({ title: cleanTitle || videoTitle, artist: artist || '' });
-        const gr = await fetchConTimeout(`${API_URL}/api/letra?${qs.toString()}`, {}, 20000);
-        if (gr.ok) {
-          const gj = await gr.json();
-          if (gj?.ok && gj.lyrics) {
-            lines = String(gj.lyrics)
-              .split(/\r?\n/)
-              .map((t: string) => t.trim())
-              .filter(Boolean)
-              .map((text: string, idx: number) => ({ time: idx * 4.5, text }));
-            result = {
-              trackName: gj.title || cleanTitle,
-              artistName: gj.artist || artist,
-              plainLyrics: gj.lyrics,
-            };
-          }
+        const gTxt = await letraDesdeGenius(cleanTitle || videoTitle, artist || '');
+        if (gTxt) {
+          lines = gTxt
+            .split(/\r?\n/)
+            .map((t: string) => t.trim())
+            .filter(Boolean)
+            .map((text: string, idx: number) => ({ time: idx * 4.5, text }));
+          result = { trackName: cleanTitle, artistName: artist, plainLyrics: gTxt };
         }
       } catch (_) {}
     }
@@ -183,7 +245,7 @@ Instrucciones estrictas:
 - Sin introducciones, sin explicaciones, sin markdown.
 - Si no conoces la canción, devuelve exactamente: NO_ENCONTRADA`;
 
-        const geminiModels = ['gemini-2.5-flash', 'gemini-1.5-flash', 'gemini-1.5-pro'];
+        const geminiModels = ['gemini-3.5-flash-lite', 'gemini-3.6-flash'];
         let geminiText = '';
 
         for (const model of geminiModels) {
@@ -316,7 +378,7 @@ Versos:
 ${JSON.stringify(originalLines)}`;
 
         // Modelos disponibles en orden de prioridad y resiliencia ante alta demanda
-        const models = ['gemini-2.5-flash', 'gemini-2.0-flash', 'gemini-1.5-flash'];
+        const models = ['gemini-3.5-flash-lite', 'gemini-3.6-flash'];
         let success = false;
 
         for (const model of models) {
