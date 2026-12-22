@@ -1,5 +1,5 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import { GEMINI_KEY } from '../config';
+import { API_URL, GEMINI_KEY } from '../config';
 
 export type LyricLine = {
   time: number; // segundos
@@ -144,6 +144,29 @@ export async function buscarLyrics(videoId: string, videoTitle: string, channel 
               trackName: lyristData.title || cleanTitle,
               artistName: lyristData.artist || artist,
               plainLyrics: lyristData.lyrics,
+            };
+          }
+        }
+      } catch (_) {}
+    }
+
+    // 3b. Genius (vía servidor, que busca en genius.com y lee la letra de la página de la canción)
+    if (lines.length === 0) {
+      try {
+        const qs = new URLSearchParams({ title: cleanTitle || videoTitle, artist: artist || '' });
+        const gr = await fetchConTimeout(`${API_URL}/api/letra?${qs.toString()}`, {}, 20000);
+        if (gr.ok) {
+          const gj = await gr.json();
+          if (gj?.ok && gj.lyrics) {
+            lines = String(gj.lyrics)
+              .split(/\r?\n/)
+              .map((t: string) => t.trim())
+              .filter(Boolean)
+              .map((text: string, idx: number) => ({ time: idx * 4.5, text }));
+            result = {
+              trackName: gj.title || cleanTitle,
+              artistName: gj.artist || artist,
+              plainLyrics: gj.lyrics,
             };
           }
         }
