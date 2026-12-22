@@ -2270,8 +2270,14 @@ async function buscar(tipo?: 'all' | 'videos' | 'songs' | 'playlists', mas = fal
       const currentHref = typeof window !== 'undefined' && window.location?.href ? window.location.href : originUrl;
       const startParam = startSec > 0 ? `&start=${startSec}` : '';
       const embedUrl = `https://www.youtube.com/embed/${cleanId}?autoplay=1&enablejsapi=1&playsinline=1&controls=1&rel=0&origin=${encodeURIComponent(originUrl)}&widget_referrer=${encodeURIComponent(currentHref)}${startParam}`;
-      setMediaUri(embedUrl);
-      mediaUriRef.current = embedUrl;
+      // Si el iframe de YouTube ya está montado, NO cambiar su src: recargarlo tarda varios
+      // segundos y en segundo plano/pantalla apagada el navegador lo suspende. El cambio de
+      // tema se hace con loadVideoById (más abajo).
+      const iframeVivo = Boolean((globalThis as any).document?.getElementById('yt-player-iframe')) && String(mediaUriRef.current || '').includes('/embed/');
+      if (!iframeVivo) {
+        setMediaUri(embedUrl);
+        mediaUriRef.current = embedUrl;
+      }
       setReproduciendo(true);
       reproduciendoRef.current = true;
       setError(null);
@@ -2298,9 +2304,9 @@ async function buscar(tipo?: 'all' | 'videos' | 'songs' | 'playlists', mas = fal
       if (el?.contentWindow) {
         try {
           if (startSec > 0) {
-            el.contentWindow.postMessage(JSON.stringify({ event: 'command', func: 'loadVideoById', args: [{ videoId: item.id, startSeconds: startSec }] }), '*');
+            el.contentWindow.postMessage(JSON.stringify({ event: 'command', func: 'loadVideoById', args: [{ videoId: cleanId, startSeconds: startSec }] }), '*');
           } else {
-            el.contentWindow.postMessage(JSON.stringify({ event: 'command', func: 'loadVideoById', args: [item.id] }), '*');
+            el.contentWindow.postMessage(JSON.stringify({ event: 'command', func: 'loadVideoById', args: [cleanId] }), '*');
           }
           el.contentWindow.postMessage(JSON.stringify({ event: 'command', func: 'unMute', args: [] }), '*');
           if (!crossoverRef.current) {
