@@ -27,7 +27,7 @@ const NativeWebView: any =
   Platform.OS === 'web' ? null : require('react-native-webview').WebView;
 import { NATIVE_AUDIO, useNativeAudio } from '../lib/nativeAudio';
 import QpAudio from '../../modules/qp-audio/src/QpAudioModule';
-import { buscarLyrics, traducirLyrics, LyricsData } from '../lib/lyrics';
+import { buscarLyrics, traducirLyrics, diagnosticoLyrics, LyricsData } from '../lib/lyrics';
 import { getPlaylists, getPlaylistsLocalesRapido, getLocalPlaylists, createPlaylist, addToPlaylist, getPlaylistItems, removeFromPlaylist, updatePlaylist, deletePlaylist, guardarPlaylistCompleta, Playlist, PlaylistItem } from '../lib/playlists';
 import {
   obtenerListasYouTube,
@@ -625,6 +625,7 @@ export default function Buscar() {
   const [lyricsOpen, setLyricsOpen] = useState(false);
   const [lyricsData, setLyricsData] = useState<LyricsData | null>(null);
   const [cargandoLyrics, setCargandoLyrics] = useState(false);
+  const [diagLyrics, setDiagLyrics] = useState<string[]>([]);
   const [traduciendoLyrics, setTraduciendoLyrics] = useState(false);
   const [modoLetra, setModoLetra] = useState<ModoLetra>('original');
   const [autoScrollLyrics, setAutoScrollLyrics] = useState(true);
@@ -2139,6 +2140,7 @@ async function buscar(tipo?: 'all' | 'videos' | 'songs' | 'playlists', mas = fal
     try {
       const data = await buscarLyrics(item.id, item.title, item.channel, item.duration);
       setLyricsData(data);
+      setDiagLyrics(data ? [] : diagnosticoLyrics());
       if (data && (modoLetra === 'traducida' || modoLetra === 'bilingue')) {
         ejecutarTraduccion(item.id, data.lines);
       }
@@ -5029,6 +5031,14 @@ Contá algo interesante: curiosidades del artista, contexto del álbum, hito his
             <View style={{ flex: 1, justifyContent: 'center', alignItems: 'center', padding: 24 }}>
               <Text style={{ fontSize: 44, marginBottom: 12 }}>🎵</Text>
               <Text style={s.empty}>No se encontró letra disponible para esta canción.</Text>
+              {diagLyrics.length > 0 ? (
+                <View style={{ marginTop: 12, alignSelf: 'stretch' }}>
+                  <Text style={[s.empty, { fontWeight: '700', marginBottom: 4 }]}>Qué probó la app:</Text>
+                  {diagLyrics.map((d, i) => (
+                    <Text key={i} style={[s.empty, { fontSize: 12 }]}>• {d}</Text>
+                  ))}
+                </View>
+              ) : null}
               {actual ? (
                 <Pressable focusable={true} style={[s.btn, { marginTop: 16, paddingVertical: 10, paddingHorizontal: 16 }]} onPress={() => cargarLyrics(actual)}>
                   <Text style={{ fontWeight: '700', color: '#111' }}>🔄 Reintentar búsqueda</Text>

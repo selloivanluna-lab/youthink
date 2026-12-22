@@ -7,6 +7,12 @@ export type LyricLine = {
   translation?: string;
 };
 
+// Motivo por fuente de la última búsqueda (para mostrarlo cuando no hay letra)
+let diagLyrics: string[] = [];
+export function diagnosticoLyrics(): string[] {
+  return diagLyrics.slice();
+}
+
 export type LyricsData = {
   id: string; // track o video id
   title: string;
@@ -108,7 +114,7 @@ function normGenius(x: string): string {
 export async function letraDesdeGenius(title: string, artist: string): Promise<string | null> {
   const q = encodeURIComponent(`${artist} ${title}`.trim());
   const sr = await fetchConTimeout(`https://genius.com/api/search/multi?per_page=5&q=${q}`, { headers: { Accept: 'application/json' } }, 12000);
-  if (!sr.ok) return null;
+  if (!sr.ok) throw new Error(`búsqueda HTTP ${sr.status}`);
   const sj = await sr.json();
   const hits: any[] = (sj?.response?.sections || [])
     .filter((s: any) => s.type === 'song')
@@ -120,11 +126,12 @@ export async function letraDesdeGenius(title: string, artist: string): Promise<s
   const puntaje = (r: any) => (aNorm && normGenius(r.primary_artist?.name).includes(aNorm) ? 2 : 0)
     + palabras.filter((w) => normGenius(r.full_title || r.title).includes(w)).length;
   const mejor = hits.map((r) => ({ r, s: puntaje(r) })).sort((a, b) => b.s - a.s)[0];
-  if (!mejor || mejor.s === 0) return null;
+  if (!mejor || mejor.s === 0) throw new Error(`sin coincidencia (${hits.length} resultados)`);
   const pr = await fetchConTimeout(mejor.r.url, { headers: { Accept: 'text/html' } }, 12000);
-  if (!pr.ok) return null;
+  if (!pr.ok) throw new Error(`página HTTP ${pr.status}`);
   const letra = letraDesdeHtmlGenius(await pr.text());
-  return letra || null;
+  if (!letra) throw new Error('página sin letra');
+  return letra;
 }
 
 // Busca letra en múltiples fuentes: LRCLIB (sincronizada), Lyrist, Genius y Gemini AI como respaldo
@@ -137,6 +144,7 @@ export async function buscarLyrics(videoId: string, videoTitle: string, channel 
     }
   } catch {}
 
+  diagLyrics = [];
   const { title: cleanTitle, artist: parsedArtist } = parseYouTubeTitle(videoTitle);
   const artist = parsedArtist || channel.replace(/\s*(?:vevo|official|channel|music)$/gi, '').trim();
 
@@ -179,6 +187,8 @@ export async function buscarLyrics(videoId: string, videoTitle: string, channel 
       } catch (_) {}
     }
 
+    if (!result?.syncedLyrics && !result?.plainLyrics) diagLyrics.push(`LRCLIB: sin letra (artista "${artist}", tema "${cleanTitle}")`);
+
     let lines: LyricLine[] = [];
     let synced = false;
 
@@ -202,6 +212,7 @@ export async function buscarLyrics(videoId: string, videoTitle: string, channel 
         const lyristArtist = encodeURIComponent(artist || '');
         const url = artist ? `https://lyrist.vercel.app/api/${lyristQuery}/${lyristArtist}` : `https://lyrist.vercel.app/api/${lyristQuery}`;
         const resp = await fetchConTimeout(url, {}, 10000);
+        if (!resp.ok) diagLyrics.push(`Lyrist: HTTP ${resp.status}`);
         if (resp.ok) {
           const lyristData = await resp.json();
           if (lyristData?.lyrics) {
@@ -231,11 +242,16 @@ export async function buscarLyrics(videoId: string, videoTitle: string, channel 
             .filter(Boolean)
             .map((text: string, idx: number) => ({ time: idx * 4.5, text }));
           result = { trackName: cleanTitle, artistName: artist, plainLyrics: gTxt };
+        } else {
+          diagLyrics.push('Genius: sin letra en la página');
         }
-      } catch (_) {}
+      } catch (e: any) {
+        diagLyrics.push('Genius: ' + String(e?.message || e));
+      }
     }
 
     // 4. Fallback final infalible: Gemini AI (busca la letra de la canción y la formatea)
+    if (lines.length === 0 && !GEMINI_KEY) diagLyrics.push('Gemini: la app no tiene clave');
     if (lines.length === 0 && GEMINI_KEY) {
       try {
         const searchTerms = `${cleanTitle} ${artist}`.trim() || videoTitle;
@@ -256,6 +272,7 @@ Instrucciones estrictas:
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify({ contents: [{ parts: [{ text: prompt }] }] }),
             }, 20000);
+            if (!gRes.ok) diagLyrics.push(`Gemini ${model}: HTTP ${gRes.status}`);
             if (gRes.ok) {
               const gJson = await gRes.json();
               const cand = gJson.candidates?.[0]?.content?.parts?.[0]?.text;
@@ -263,8 +280,11 @@ Instrucciones estrictas:
                 geminiText = cand.trim();
                 break;
               }
+              diagLyrics.push(`Gemini ${model}: no conoce la canción`);
             }
-          } catch (_) {}
+          } catch (e: any) {
+            diagLyrics.push(`Gemini ${model}: ${String(e?.message || e)}`);
+          }
         }
 
         if (geminiText) {
