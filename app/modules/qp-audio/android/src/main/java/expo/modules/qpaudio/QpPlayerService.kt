@@ -110,11 +110,24 @@ class QpPlayerService : MediaSessionService() {
 
     exo.addListener(object : Player.Listener {
       override fun onIsPlayingChanged(isPlaying: Boolean) {
-        if (isPlaying) ticker.run() else { main.removeCallbacks(ticker); pushState() }
+        if (isPlaying) {
+          errorRetry = 0
+          ticker.run()
+        } else { main.removeCallbacks(ticker); pushState() }
       }
       override fun onPlaybackStateChanged(playbackState: Int) { pushState() }
       override fun onAudioSessionIdChanged(audioSessionId: Int) { attachEq(audioSessionId) }
       override fun onPlayerError(error: PlaybackException) {
+        // Un stream puede devolver 403/410 aunque se haya resuelto hace segundos.
+        // Re-resolvemos una vez antes de avisar al JS para no cortar el play.
+        val req = lastPlayRequest
+        if (req != null && errorRetry < 1) {
+          errorRetry++
+          main.postDelayed({
+            playVideo(req.videoId, req.title, req.artist, req.artworkUri, req.startPositionSeconds)
+          }, 400)
+          return
+        }
         QpEvents.push(
           mapOf(
             "resolving" to false,
@@ -238,9 +251,17 @@ class QpPlayerService : MediaSessionService() {
   }
 
   private val currentRequestId = java.util.concurrent.atomic.AtomicLong(0)
+  private data class PlayRequest(
+    val videoId: String, val title: String, val artist: String,
+    val artworkUri: String, val startPositionSeconds: Double
+  )
+  private var lastPlayRequest: PlayRequest? = null
+  private var errorRetry = 0
 
   fun playVideo(videoId: String, title: String, artist: String = "", artworkUri: String? = "", startPositionSeconds: Double = 0.0) {
     val reqId = currentRequestId.incrementAndGet()
+    lastPlayRequest = PlayRequest(videoId, title, artist, artworkUri ?: "", startPositionSeconds)
+    errorRetry = 0
     val startMs = if (startPositionSeconds > 0) (startPositionSeconds * 1000).toLong() else 0L
     // Detener y limpiar inmediatamente cualquier reproducción previa para evitar audios simultáneos
     main.post {

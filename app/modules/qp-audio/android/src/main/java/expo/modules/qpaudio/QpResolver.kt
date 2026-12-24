@@ -34,25 +34,42 @@ object QpResolver {
 
   fun resolveAudio(videoId: String): Result {
     ensureInit()
-    val extractor = ServiceList.YouTube.getStreamExtractor("https://www.youtube.com/watch?v=$videoId")
-    extractor.fetchPage()
-
-    val best = extractor.audioStreams
-      .filter { it.content.isNotEmpty() }
-      // Preferimos m4a/AAC (reproduce en Android y iOS), luego el de mayor bitrate.
-      .sortedWith(
-        compareByDescending<AudioStream> { it.format?.name?.contains("M4A", ignoreCase = true) == true }
-          .thenByDescending { it.averageBitrate }
-      )
-      .firstOrNull()
-      ?: throw IllegalStateException("sin streams de audio para $videoId")
-
-    return Result(
-      url = best.content,
-      title = extractor.name,
-      bitrate = best.averageBitrate,
-      mime = best.format?.mimeType ?: "audio/mp4",
+    // YouTube devuelve respuestas distintas según región/idioma; si la primera
+    // extracción falla o no trae streams, reintentamos con otra región antes de
+    // dar por perdida la canción (era la causa de "a veces no reproduce").
+    val variantes = listOf(
+      Pair(Localization("es", "AR"), ContentCountry("AR")),
+      Pair(Localization("en", "US"), ContentCountry("US"))
     )
+    var ultimoError: Exception? = null
+    for ((loc, country) in variantes) {
+      try {
+        NewPipe.init(QpDownloader(), loc, country)
+        val extractor = ServiceList.YouTube.getStreamExtractor("https://www.youtube.com/watch?v=$videoId")
+        extractor.fetchPage()
+
+        val best = extractor.audioStreams
+          .filter { it.content.isNotEmpty() }
+          // Preferimos m4a/AAC (reproduce en Android y iOS), luego el de mayor bitrate.
+          .sortedWith(
+            compareByDescending<AudioStream> { it.format?.name?.contains("M4A", ignoreCase = true) == true }
+              .thenByDescending { it.averageBitrate }
+          )
+          .firstOrNull()
+          ?: throw IllegalStateException("sin streams de audio para $videoId")
+
+        return Result(
+          url = best.content,
+          title = extractor.name,
+          bitrate = best.averageBitrate,
+          mime = best.format?.mimeType ?: "audio/mp4",
+        )
+      } catch (e: Exception) {
+        ultimoError = e
+        Thread.sleep(250)
+      }
+    }
+    throw ultimoError ?: IllegalStateException("sin streams de audio para $videoId")
   }
 
   fun resolveVideo(videoId: String): VideoResult {

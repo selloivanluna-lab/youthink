@@ -254,6 +254,8 @@ export default function Buscar() {
   const fallbackWebViewTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const actualRetryRef = useRef<YtResult | null>(null);
   const forzarPlayTimersRef = useRef<any[]>([]);
+  // Orden monotonic de reproducción: descarta resultados asíncronos de un play anterior
+  const playSeqRef = useRef(0);
 
   // Función auxiliar para graduar volumen del iframe de YouTube (Web) sin mutear
   function setWebPlayerVolume(vol: number) {
@@ -331,6 +333,22 @@ export default function Buscar() {
           var firstScriptTag = document.getElementsByTagName('script')[0];
           firstScriptTag.parentNode.insertBefore(tag, firstScriptTag);
           var player;
+          var intentosPlay = 0;
+          function enviar(d) {
+            if (window.ReactNativeWebView) window.ReactNativeWebView.postMessage(JSON.stringify(d));
+          }
+          function intentarPlay() {
+            if (!player) return;
+            try {
+              player.unMute();
+              var st = player.getPlayerState();
+              if (st !== 1 && st !== 3) player.playVideo();
+              if ((st === -1 || st === 5) && intentosPlay < 8) {
+                intentosPlay++;
+                setTimeout(intentarPlay, 500);
+              }
+            } catch (e) {}
+          }
           function onYouTubeIframeAPIReady() {
             player = new YT.Player('player', {
               videoId: '${cleanId}',
@@ -344,20 +362,23 @@ export default function Buscar() {
                 'origin': 'https://www.youtube.com'
               },
               events: {
+                'onReady': function () {
+                  intentarPlay();
+                  setTimeout(intentarPlay, 400);
+                  setTimeout(intentarPlay, 1200);
+                },
                 'onStateChange': onPlayerStateChange,
                 'onError': onPlayerError
               }
             });
           }
           function onPlayerError(e) {
-            if (window.ReactNativeWebView) {
-              window.ReactNativeWebView.postMessage(JSON.stringify({ __qpErr: e.data }));
-            }
+            enviar({ __qpErr: e.data });
           }
           function onPlayerStateChange(e) {
-            if (e.data === 0 && window.ReactNativeWebView) {
-              window.ReactNativeWebView.postMessage(JSON.stringify({ __qp: 1, e: true }));
-            }
+            if (e.data === 1 || e.data === 3) enviar({ __qp: 1, p: true });
+            else if (e.data === 2) enviar({ __qp: 1, p: false });
+            else if (e.data === 0) enviar({ __qp: 1, e: true, p: false });
           }
         </script>
       </body>
@@ -798,7 +819,8 @@ export default function Buscar() {
     siguienteRef.current(true);
   }
 
-  // Fallo al reproducir: primero recarga la pista a los 5 s; si vuelve a fallar, pasa a la siguiente.
+  // Fallo al reproducir: reintenta la misma canción, luego prueba el embed de
+  // YouTube (sin saltear la canción elegida) y recién ahí pasa a la siguiente.
   const falloRef = useRef<{ id: string; intentos: number; pendiente: boolean }>({ id: '', intentos: 0, pendiente: false });
   const manejarFalloRef = useRef<(motivo: string, trackId?: string) => void>(() => {});
   function manejarFalloPista(motivo: string, trackId?: string) {
@@ -806,20 +828,36 @@ export default function Buscar() {
     if (!id || id !== currentTrackIdRef.current) return;
     const f = falloRef.current;
     if (f.pendiente) return; // ya hay una recarga en curso para esta pista
-    if (f.id === id && f.intentos >= 1) {
+    if (f.id === id && f.intentos >= 2) {
       falloRef.current = { id: '', intentos: 0, pendiente: false };
       setError(`No se pudo reproducir (${motivo}). Pasando a la siguiente…`);
       setTimeout(() => avanzarPorFin(id), 800);
       return;
     }
+    if (f.id === id && f.intentos === 1) {
+      falloRef.current = { id, intentos: 2, pendiente: false };
+      const tr = actualRef.current;
+      if (tr && audioRef.current && NATIVE_AUDIO) {
+        setError(`El audio directo falló (${motivo}). Abriendo YouTube en la app…`);
+        setTimeout(() => {
+          if (currentTrackIdRef.current === id && actualRef.current?.id === id) {
+            usarWebView(actualRef.current);
+          }
+        }, 300);
+      } else {
+        setError(`No se pudo reproducir (${motivo}). Pasando a la siguiente…`);
+        setTimeout(() => avanzarPorFin(id), 800);
+      }
+      return;
+    }
     falloRef.current = { id, intentos: 1, pendiente: true };
-    setError(`No se pudo reproducir (${motivo}). Recargando en 5 s…`);
+    setError(`No se pudo reproducir (${motivo}). Recargando en 3 s…`);
     setTimeout(() => {
       falloRef.current = { ...falloRef.current, pendiente: false };
       if (currentTrackIdRef.current !== id || !actualRef.current) return;
       setError(null);
       aplicar(actualRef.current, audioRef.current, idxRef.current, true);
-    }, 5000);
+    }, 3000);
   }
 
   manejarFalloRef.current = manejarFalloPista;
@@ -952,7 +990,9 @@ export default function Buscar() {
             const tr = actualRetryRef.current;
             if (tr && !tvRef.current && tr.id === currentTrackIdRef.current) {
               if (fallbackWebViewTimerRef.current) clearTimeout(fallbackWebViewTimerRef.current);
+              const seqFallo = playSeqRef.current;
               fallbackWebViewTimerRef.current = setTimeout(() => {
+                if (seqFallo !== playSeqRef.current) return;
                 if (tr.id === currentTrackIdRef.current) {
                   try { usarWebView(tr); } catch (_) {}
                 }
@@ -2207,6 +2247,7 @@ async function buscar(tipo?: 'all' | 'videos' | 'songs' | 'playlists', mas = fal
   }
 
   async function aplicar(item: YtResult, audio: boolean = audioRef.current, idx: number, autoPlay = true, forzarModoManual = false) {
+    const seq = ++playSeqRef.current;
     // Si el usuario cambia manualmente con el botón o toggle, respetamos su elección.
     // Solo forzamos video si el usuario está en la pestaña videos y no eligió audio explícitamente.
     const esVideoTab = !forzarModoManual && (searchType === 'videos');
@@ -2269,9 +2310,14 @@ async function buscar(tipo?: 'all' | 'videos' | 'songs' | 'playlists', mas = fal
       setQIdx(idx);
       idxRef.current = idx;
     }
-    cargarLyrics(item);
+    // Las letras se cargan SOLO cuando se abre el modal de letras: lanzarlas en
+    // cada play saturaba la red y el WebView oculto interfería con el inicio del audio.
+    setLyricsData(null);
+    setDiagLyrics([]);
+    setLetraWv(null);
     // Consultar progreso previo guardado para reanudar en el segundo exacto
     const savedPos = await obtenerProgreso(item.id);
+    if (seq !== playSeqRef.current) return;
     const startSec = (savedPos && savedPos > 8) ? Math.floor(savedPos) : 0;
     if (startSec > 0) {
       setResumingInfo({ pos: startSec, trackId: item.id });
@@ -2284,15 +2330,16 @@ async function buscar(tipo?: 'all' | 'videos' | 'songs' | 'playlists', mas = fal
       posRef.current = 0;
     }
 
-    // Timeout de 12s: si en ese tiempo no llegó ningún evento del reproductor nativo,
-    // mostramos botón de reintento en lugar del spinner infinito.
+    // Timeout de 26s (el nativo da hasta 25s para extraer): sólo mostramos
+    // botón de reintento si realmente se colgó, no mientras sigue resolviendo.
     if (isAudio) {
       audioTimeoutRef.current = setTimeout(() => {
+        if (seq !== playSeqRef.current) return;
         setAudioTimeout((prev) => {
           if (!prev) return true;
           return prev;
         });
-      }, 12000);
+      }, 26000);
     }
     // En Web (PC / iPhone Safari): reproducir directo vía iframe de YouTube sin depender del backend en la nube
     if (Platform.OS === 'web') {
