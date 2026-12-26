@@ -157,12 +157,12 @@ export default function Radio() {
     <View style={s.container}>
       {/* Buscador de Radio */}
       <View style={s.searchSection}>
-        <Text style={s.sectionHeader}>📻 Buscador de Radio</Text>
-        <Text style={s.subText}>Iniciá una estación infinita a partir de cualquier artista, género o canción:</Text>
+        <Text style={s.sectionHeader}>📻 Creá tu estación</Text>
+        <Text style={s.subText}>Elegí un artista, género o canción y la radio sigue sonando sin parar.</Text>
         <View style={s.searchRow}>
           <TextInput
             style={s.input}
-            placeholder="Ej: Charly García, Synthwave, Dua Lipa..."
+            placeholder="Ej: Charly García, Synthwave, Dua Lipa…"
             placeholderTextColor={theme.colors.textDim}
             value={query}
             onChangeText={setQuery}
@@ -170,11 +170,11 @@ export default function Radio() {
             returnKeyType="search"
           />
           <Pressable
-            style={s.btn}
+            style={[s.btn, (!query.trim() || cargando) && s.btnDisabled]}
             onPress={() => query.trim() && iniciarEstacion(query.trim(), query.trim())}
             disabled={!query.trim() || cargando}
           >
-            <Text style={s.btnText}>{cargando ? '⏳' : '▶ Radio'}</Text>
+            <Text style={s.btnText}>{cargando ? '…' : '▶ Sintonizar'}</Text>
           </Pressable>
         </View>
       </View>
@@ -291,19 +291,25 @@ const s = StyleSheet.create({
     paddingTop: 12,
   },
   searchSection: {
-    paddingHorizontal: 16,
+    marginHorizontal: 16,
     marginBottom: 16,
+    padding: 16,
+    borderRadius: 18,
+    backgroundColor: theme.colors.surface,
+    borderWidth: 1,
+    borderColor: theme.colors.border,
   },
   sectionHeader: {
-    fontSize: 16,
+    fontSize: 20,
     fontWeight: '800',
-    color: theme.colors.gold,
+    color: theme.colors.text,
     marginBottom: 4,
   },
   subText: {
     fontSize: 12,
     color: theme.colors.textDim,
-    marginBottom: 10,
+    marginBottom: 12,
+    lineHeight: 18,
   },
   searchRow: {
     flexDirection: 'row',
@@ -311,23 +317,24 @@ const s = StyleSheet.create({
   },
   input: {
     flex: 1,
-    height: 44,
-    backgroundColor: theme.colors.surface,
+    height: 46,
+    backgroundColor: theme.colors.surface2,
     borderWidth: 1,
     borderColor: theme.colors.border,
-    borderRadius: 8,
-    paddingHorizontal: 12,
+    borderRadius: 12,
+    paddingHorizontal: 14,
     color: theme.colors.text,
     fontSize: 14,
   },
   btn: {
-    height: 44,
+    height: 46,
     paddingHorizontal: 16,
     backgroundColor: theme.colors.gold,
-    borderRadius: 8,
+    borderRadius: 12,
     justifyContent: 'center',
     alignItems: 'center',
   },
+  btnDisabled: { opacity: 0.45 },
   btnText: {
     color: '#111',
     fontWeight: '800',

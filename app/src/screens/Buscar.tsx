@@ -3995,51 +3995,55 @@ Contá algo interesante: curiosidades del artista, contexto del álbum, hito his
       </View>
 
       <View style={s.searchRow}>
-        <TextInput style={s.input} placeholder="Buscar música y videos…" placeholderTextColor={theme.colors.textDim}
+        <TextInput style={s.input} placeholder="¿Qué querés escuchar hoy?" placeholderTextColor={theme.colors.textDim}
           value={query} onChangeText={setQuery} onSubmitEditing={buscarDesdeInput} returnKeyType="search" autoCorrect={false} />
-        <TvPressable style={s.btn} onPress={buscarDesdeInput}><Text style={s.btnText}>🔎</Text></TvPressable>
+        <TvPressable style={s.btn} onPress={buscarDesdeInput}><Text style={s.btnText}>Buscar</Text></TvPressable>
       </View>
-      <View style={{ flexDirection: 'row', paddingHorizontal: 12, gap: 6, marginBottom: 4 }}>
+      <View style={s.filterRow}>
         {((['all', 'songs', 'playlists', 'videos'] as const)).map((t) => {
           const activo = t === searchType;
+          const label = t === 'all' ? 'Todo' : t === 'songs' ? 'Canciones' : t === 'playlists' ? 'Listas' : 'Videos';
+          const icon = t === 'all' ? '🌐' : t === 'songs' ? '🎵' : t === 'playlists' ? '📑' : '▶️';
           return (
             <TvPressable
               key={t}
               onPress={() => buscarConTipo(t)}
-              style={{ paddingHorizontal: 10, paddingVertical: 4, borderRadius: 14,
-                backgroundColor: activo ? theme.colors.gold + '22' : 'transparent',
-                borderWidth: 1, borderColor: activo ? theme.colors.gold : theme.colors.border }}
+              style={[s.filterChip, activo && s.filterChipActive]}
             >
-              <Text style={{ color: activo ? theme.colors.gold : theme.colors.textDim, fontSize: 12, fontWeight: activo ? '700' : '400' }}>
-                {t === 'all' ? '🌐 Todo' : t === 'songs' ? '🎵 Canciones' : t === 'playlists' ? '📑 Listas' : '▶️ Videos'}
-              </Text>
+              <Text style={[s.filterChipText, activo && s.filterChipTextActive]}>{icon} {label}</Text>
             </TvPressable>
           );
         })}
       </View>
 
-      <View style={s.toggleRow}>
-        <Text style={s.toggleLabel}>🔊 Solo audio (ahorra datos)</Text>
-        <Switch value={soloAudio} onValueChange={setAudio} trackColor={{ true: theme.colors.gold, false: theme.colors.border }} />
+      <View style={s.optionsCard}>
+        <View style={s.toggleRow}>
+          <View style={{ flex: 1 }}>
+            <Text style={s.toggleLabel}>Solo audio</Text>
+            <Text style={s.toggleSub}>Ahorra datos y reproduce más rápido</Text>
+          </View>
+          <Switch value={soloAudio} onValueChange={setAudio} trackColor={{ true: theme.colors.gold, false: theme.colors.border }} thumbColor={soloAudio ? '#fff7d6' : '#f4f3f4'} />
+        </View>
+        <View style={s.toggleDivider} />
+        <View style={s.toggleRow}>
+          <View style={{ flex: 1 }}>
+            <Text style={s.toggleLabel}>Reproducción continua</Text>
+            <Text style={s.toggleSub}>Pasa automáticamente al siguiente tema</Text>
+          </View>
+          <Switch value={autoSiguiente} onValueChange={setAuto} trackColor={{ true: theme.colors.gold, false: theme.colors.border }} thumbColor={autoSiguiente ? '#fff7d6' : '#f4f3f4'} />
+        </View>
       </View>
-      <View style={s.toggleRow}>
-        <Text style={s.toggleLabel}>⏭️ Avanzar solo a la siguiente</Text>
-        <Switch value={autoSiguiente} onValueChange={setAuto} trackColor={{ true: theme.colors.gold, false: theme.colors.border }} />
-      </View>
-      {/* Acceso directo a listas de reproducción */}
-      <View style={{ flexDirection: 'row', gap: 8, marginVertical: 6 }}>
-        <TvPressable
-          style={{ flex: 1, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8, paddingVertical: 10, borderRadius: 10, backgroundColor: theme.colors.surface2, borderWidth: 1, borderColor: theme.colors.border }}
-          onPress={abrirModalPlaylists}
-        >
-          <Text style={{ fontSize: 16 }}>📋</Text>
-          <Text style={{ color: theme.colors.gold, fontWeight: '700', fontSize: 13 }}>Mis Playlists / Editar</Text>
+      <View style={s.quickActionsRow}>
+        <TvPressable style={s.quickActionBtn} onPress={abrirModalPlaylists}>
+          <Text style={s.quickActionIcon}>📋</Text>
+          <View style={{ flex: 1 }}>
+            <Text style={s.quickActionTitle}>Mis playlists</Text>
+            <Text style={s.quickActionSub}>Abrí, editá y organizá tu música</Text>
+          </View>
         </TvPressable>
-        <TvPressable
-          style={{ paddingHorizontal: 16, paddingVertical: 10, borderRadius: 10, backgroundColor: theme.colors.surface2, borderWidth: 1, borderColor: theme.colors.border, alignItems: 'center', justifyContent: 'center' }}
-          onPress={actualizarApp}
-        >
-          <Text style={{ color: theme.colors.textDim, fontWeight: '700', fontSize: 12 }}>🔄 Actualizar</Text>
+        <TvPressable style={s.quickActionBtnSecondary} onPress={actualizarApp}>
+          <Text style={{ fontSize: 16 }}>🔄</Text>
+          <Text style={s.quickActionSecondaryText}>Actualizar</Text>
         </TvPressable>
       </View>
 
@@ -5357,12 +5361,27 @@ Contá algo interesante: curiosidades del artista, contexto del álbum, hito his
 
 const s = StyleSheet.create({
   container: { flex: 1, backgroundColor: theme.colors.bg, padding: 12 },
-  searchRow: { flexDirection: 'row', gap: 8, marginBottom: 8 },
-  input: { flex: 1, backgroundColor: theme.colors.surface2, color: theme.colors.text, borderRadius: theme.radius, paddingHorizontal: 14, paddingVertical: 12, fontSize: 16 },
-  btn: { backgroundColor: theme.colors.gold, borderRadius: theme.radius, paddingHorizontal: 18, justifyContent: 'center' },
-  btnText: { fontSize: 18 },
-  toggleRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: 6 },
-  toggleLabel: { color: theme.colors.textDim, fontSize: 13 },
+  searchRow: { flexDirection: 'row', gap: 8, marginBottom: 10 },
+  input: { flex: 1, backgroundColor: theme.colors.surface2, color: theme.colors.text, borderRadius: 14, paddingHorizontal: 16, paddingVertical: 13, fontSize: 15, borderWidth: 1, borderColor: theme.colors.border },
+  btn: { backgroundColor: theme.colors.gold, borderRadius: 14, paddingHorizontal: 18, justifyContent: 'center', minWidth: 88, alignItems: 'center' },
+  btnText: { fontSize: 14, fontWeight: '800', color: '#111' },
+  filterRow: { flexDirection: 'row', paddingHorizontal: 0, gap: 8, marginBottom: 10, flexWrap: 'wrap' },
+  filterChip: { paddingHorizontal: 12, paddingVertical: 8, borderRadius: 999, backgroundColor: theme.colors.surface2, borderWidth: 1, borderColor: theme.colors.border },
+  filterChipActive: { backgroundColor: 'rgba(229,178,31,0.14)', borderColor: theme.colors.gold },
+  filterChipText: { color: theme.colors.textDim, fontSize: 12, fontWeight: '600' },
+  filterChipTextActive: { color: theme.colors.gold, fontWeight: '800' },
+  quickActionsRow: { flexDirection: 'row', gap: 8, marginBottom: 10 },
+  quickActionBtn: { flex: 1, flexDirection: 'row', alignItems: 'center', gap: 10, paddingVertical: 12, paddingHorizontal: 14, borderRadius: 14, backgroundColor: theme.colors.surface2, borderWidth: 1, borderColor: theme.colors.border },
+  quickActionIcon: { fontSize: 18 },
+  quickActionTitle: { color: theme.colors.text, fontWeight: '700', fontSize: 14 },
+  quickActionSub: { color: theme.colors.textDim, fontSize: 11, marginTop: 2 },
+  quickActionBtnSecondary: { paddingHorizontal: 14, paddingVertical: 12, borderRadius: 14, backgroundColor: theme.colors.surface2, borderWidth: 1, borderColor: theme.colors.border, alignItems: 'center', justifyContent: 'center', gap: 4, minWidth: 96 },
+  quickActionSecondaryText: { color: theme.colors.textDim, fontWeight: '700', fontSize: 12 },
+  optionsCard: { backgroundColor: theme.colors.surface, borderRadius: 16, borderWidth: 1, borderColor: theme.colors.border, paddingHorizontal: 14, paddingVertical: 4, marginBottom: 10 },
+  toggleRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingVertical: 10, gap: 12 },
+  toggleDivider: { height: 1, backgroundColor: theme.colors.border },
+  toggleLabel: { color: theme.colors.text, fontSize: 14, fontWeight: '600' },
+  toggleSub: { color: theme.colors.textDim, fontSize: 11, marginTop: 2 },
   updateBtn: { backgroundColor: theme.colors.surface2, borderRadius: 8, paddingVertical: 8, alignItems: 'center', marginBottom: 8 },
   updateBtnText: { color: theme.colors.gold, fontWeight: '600', fontSize: 13 },
   playAll: { backgroundColor: theme.colors.accent, borderRadius: 10, paddingVertical: 10, alignItems: 'center', marginVertical: 8 },

@@ -1016,17 +1016,17 @@ export default function Sesion() {
 
 const s = StyleSheet.create({
   root: { flex: 1, backgroundColor: theme.colors.bg },
-  content: { padding: 16, gap: 14, paddingBottom: 40 },
+  content: { padding: 16, gap: 14, paddingBottom: 110 },
   center: { flex: 1, alignItems: 'center', justifyContent: 'center', backgroundColor: theme.colors.bg },
 
-  hero: { alignItems: 'center', paddingVertical: 28 },
-  heroIcon: { fontSize: 48, marginBottom: 8 },
-  heroTitle: { color: theme.colors.text, fontSize: 28, fontWeight: '900', letterSpacing: 1 },
-  heroSub: { color: theme.colors.textDim, fontSize: 14, marginTop: 6, textAlign: 'center' },
+  hero: { alignItems: 'center', paddingVertical: 20 },
+  heroIcon: { fontSize: 40, marginBottom: 6 },
+  heroTitle: { color: theme.colors.gold, fontSize: 26, fontWeight: '900', letterSpacing: 0.5 },
+  heroSub: { color: theme.colors.textDim, fontSize: 13, marginTop: 6, textAlign: 'center', lineHeight: 19 },
 
   card: {
     backgroundColor: theme.colors.surface,
-    borderRadius: theme.radius,
+    borderRadius: 18,
     borderWidth: 1,
     borderColor: theme.colors.border,
     padding: 18,
