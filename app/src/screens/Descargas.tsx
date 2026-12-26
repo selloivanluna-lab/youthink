@@ -95,31 +95,6 @@ export default function Descargas() {
     setPlayingId(null);
   }
 
-  function registrarControlesDescargas(getTrack: () => DownloadedTrack | null) {
-    playerStore.registerControls({
-      togglePlay: () => {
-        const t = getTrack();
-        if (!t) return;
-        if (Platform.OS === 'web') {
-          const a = audioRef.current;
-          if (!a) return;
-          if (a.paused) { a.play().catch(() => {}); playerStore.setState({ reproduciendo: true }); }
-          else { a.pause(); playerStore.setState({ reproduciendo: false }); }
-          return;
-        }
-        const st = playerStore.getState();
-        if (st.reproduciendo) { native.pause(); playerStore.setState({ reproduciendo: false }); }
-        else { native.resume(); playerStore.setState({ reproduciendo: true }); }
-      },
-      abrirPlayer: () => {
-        // Descargas no tiene modal de player; llevar al usuario a la pesta?a Descargas ya es suficiente.
-      },
-      cerrar: () => {
-        pararAudio();
-      },
-    });
-  }
-
   function reproducir(track: DownloadedTrack) {
     if (Platform.OS === 'web') {
       const audioUrl = track.localPath.startsWith('http') ? track.localPath : null;
@@ -160,8 +135,6 @@ export default function Descargas() {
           reproduciendo: true,
           playerVisible: false,
         });
-        registrarControlesDescargas(() => track);
-
         audio.onended = () => {
           setPlayingId(null);
           audioRef.current = null;
@@ -209,7 +182,6 @@ export default function Descargas() {
 
     // Reproducir offline con ExoPlayer directamente desde track.localPath
     native.play(track.localPath, track.title, track.artist, track.thumb || '');
-    registrarControlesDescargas(() => track);
     playerStore.setState({
       actual: {
         id: track.id,
@@ -230,9 +202,9 @@ export default function Descargas() {
   if (loading) {
     return (
       <View style={s.center}>
-        <Text style={{ fontSize: 42, marginBottom: 10 }}>??</Text>
-        <Text style={s.emptyTitle}>Cargando descargas?</Text>
-        <Text style={s.dimText}>Buscando tu m?sica guardada en este dispositivo.</Text>
+        <Text style={{ fontSize: 42, marginBottom: 10 }}>⬇️</Text>
+        <Text style={s.emptyTitle}>Cargando descargas…</Text>
+        <Text style={s.dimText}>Buscando tu música guardada en este dispositivo.</Text>
       </View>
     );
   }
@@ -240,10 +212,10 @@ export default function Descargas() {
   if (tracks.length === 0) {
     return (
       <View style={s.center}>
-        <View style={s.emptyIconWrap}><Text style={{ fontSize: 44 }}>??</Text></View>
-        <Text style={s.emptyTitle}>Todav?a no ten?s descargas</Text>
+        <View style={s.emptyIconWrap}><Text style={{ fontSize: 44 }}>⬇️</Text></View>
+        <Text style={s.emptyTitle}>Todavía no tenés descargas</Text>
         <Text style={s.dimText}>
-          Cuando guardes canciones desde Play o Library Crew, van a aparecer ac? para escucharlas sin internet.
+          Cuando guardes canciones desde Play o Library Crew, van a aparecer acá para escucharlas sin internet.
         </Text>
       </View>
     );
@@ -300,7 +272,7 @@ export default function Descargas() {
                 style={[s.btn, s.btnPlay]}
                 onPress={() => reproducir(item)}
               >
-                <Text style={{ fontSize: 18, color: theme.colors.gold }}>{isPlaying ? '?' : '?'}</Text>
+                <Text style={{ fontSize: 18, color: theme.colors.gold }}>{isPlaying ? '⏸' : '▶'}</Text>
               </Pressable>
               <Pressable
                 focusable={true}

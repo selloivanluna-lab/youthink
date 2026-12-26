@@ -129,13 +129,12 @@ export default function App() {
               headerStyle: { backgroundColor: theme.colors.surface, elevation: 0, shadowOpacity: 0, borderBottomWidth: 1, borderBottomColor: theme.colors.border },
               headerTitleStyle: { color: theme.colors.text, fontSize: 17, fontWeight: '700' },
               headerTitleAlign: 'center',
+              // Sin height/paddingBottom manuales: React Navigation respeta
+              // automáticamente el safe-area inferior (gestos / botones del sistema).
               tabBarStyle: {
                 backgroundColor: theme.colors.surface,
                 borderTopColor: theme.colors.border,
                 borderTopWidth: 1,
-                height: Platform.OS === 'ios' ? 88 : 64,
-                paddingBottom: Platform.OS === 'ios' ? 24 : 8,
-                paddingTop: 8,
               },
               tabBarLabelStyle: { fontSize: 11, fontWeight: '600' },
               tabBarActiveTintColor: theme.colors.gold,

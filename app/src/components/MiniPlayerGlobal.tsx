@@ -40,20 +40,20 @@ export default function MiniPlayerGlobal({ onPressExpand, currentTab }: MiniPlay
 
   const currentActiveTab = state.activeTab || currentTab;
 
-  // Si suena Library Crew y estamos dentro de la pesta?a Library Crew,
+  // Si suena Library Crew y estamos dentro de la pestaña Library Crew,
   // la propia pantalla ya muestra su barra completa con seekbar y ecualizador.
   if (actual.source === 'crew' && currentActiveTab === 'Library Crew') {
     return null;
   }
 
-  // En Descargas, la propia pantalla maneja la reproducci?n local.
+  // En Descargas, la propia pantalla maneja la reproducción local.
   if (actual.source === 'download' && currentActiveTab === 'Descargas') {
     return null;
   }
 
   // En Web, si la fuente NO es 'crew' ni 'download', el miniplayer de YouTube lo renderiza el portal
   // persistente de Buscar.tsx para mantener el iframe montado sin duplicar la interfaz.
-  // En cambio en Android nativo, MiniPlayerGlobal es el ?NICO miniplayer y debe estar visible siempre al minimizar.
+  // En cambio en Android nativo, MiniPlayerGlobal es el ÚNICO miniplayer y debe estar visible siempre al minimizar.
   if (Platform.OS === 'web' && actual.source !== 'crew' && actual.source !== 'download') {
     return null;
   }
@@ -108,7 +108,7 @@ export default function MiniPlayerGlobal({ onPressExpand, currentTab }: MiniPlay
           />
         ) : (
           <View style={[s.thumb, s.thumbFallback]}>
-            <Text style={{ fontSize: 20 }}>??</Text>
+            <Text style={{ fontSize: 20 }}>👥</Text>
           </View>
         )}
 
@@ -125,7 +125,7 @@ export default function MiniPlayerGlobal({ onPressExpand, currentTab }: MiniPlay
             </Text>
             {getRating(actual.id) > 0 ? (
               <Text style={{ color: theme.colors.gold, fontSize: 11, fontWeight: '700' }}>
-                ? {getRating(actual.id)}
+                ★ {getRating(actual.id)}
               </Text>
             ) : null}
           </View>
@@ -140,7 +140,7 @@ export default function MiniPlayerGlobal({ onPressExpand, currentTab }: MiniPlay
           }}
           hitSlop={8}
         >
-          <Text style={s.btnIcon}>{reproduciendo ? '?' : '?'}</Text>
+          <Text style={s.btnIcon}>{reproduciendo ? '⏸' : '▶'}</Text>
         </Pressable>
 
         <Pressable
@@ -152,7 +152,7 @@ export default function MiniPlayerGlobal({ onPressExpand, currentTab }: MiniPlay
           }}
           hitSlop={8}
         >
-          <Text style={s.closeIcon}>?</Text>
+          <Text style={s.closeIcon}>✕</Text>
         </Pressable>
       </Pressable>
       <View style={s.progressTrack}>
