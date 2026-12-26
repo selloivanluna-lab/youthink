@@ -95,6 +95,31 @@ export default function Descargas() {
     setPlayingId(null);
   }
 
+  function registrarControlesDescargas(getTrack: () => DownloadedTrack | null) {
+    playerStore.registerControls({
+      togglePlay: () => {
+        const t = getTrack();
+        if (!t) return;
+        if (Platform.OS === 'web') {
+          const a = audioRef.current;
+          if (!a) return;
+          if (a.paused) { a.play().catch(() => {}); playerStore.setState({ reproduciendo: true }); }
+          else { a.pause(); playerStore.setState({ reproduciendo: false }); }
+          return;
+        }
+        const st = playerStore.getState();
+        if (st.reproduciendo) { native.pause(); playerStore.setState({ reproduciendo: false }); }
+        else { native.resume(); playerStore.setState({ reproduciendo: true }); }
+      },
+      abrirPlayer: () => {
+        // Descargas no tiene modal de player; llevar al usuario a la pesta?a Descargas ya es suficiente.
+      },
+      cerrar: () => {
+        pararAudio();
+      },
+    });
+  }
+
   function reproducir(track: DownloadedTrack) {
     if (Platform.OS === 'web') {
       const audioUrl = track.localPath.startsWith('http') ? track.localPath : null;
@@ -135,11 +160,12 @@ export default function Descargas() {
           reproduciendo: true,
           playerVisible: false,
         });
+        registrarControlesDescargas(() => track);
 
         audio.onended = () => {
           setPlayingId(null);
           audioRef.current = null;
-          playerStore.setState({ reproduciendo: false });
+          playerStore.setState({ reproduciendo: false, actual: null, playerVisible: false });
         };
         return;
       }
@@ -183,6 +209,7 @@ export default function Descargas() {
 
     // Reproducir offline con ExoPlayer directamente desde track.localPath
     native.play(track.localPath, track.title, track.artist, track.thumb || '');
+    registrarControlesDescargas(() => track);
     playerStore.setState({
       actual: {
         id: track.id,
@@ -203,7 +230,9 @@ export default function Descargas() {
   if (loading) {
     return (
       <View style={s.center}>
-        <Text style={s.dimText}>Cargando descargas…</Text>
+        <Text style={{ fontSize: 42, marginBottom: 10 }}>??</Text>
+        <Text style={s.emptyTitle}>Cargando descargas?</Text>
+        <Text style={s.dimText}>Buscando tu m?sica guardada en este dispositivo.</Text>
       </View>
     );
   }
@@ -211,11 +240,10 @@ export default function Descargas() {
   if (tracks.length === 0) {
     return (
       <View style={s.center}>
-        <Text style={{ fontSize: 52, marginBottom: 14 }}>⬇️</Text>
-        <Text style={s.emptyTitle}>No tenés descargas</Text>
+        <View style={s.emptyIconWrap}><Text style={{ fontSize: 44 }}>??</Text></View>
+        <Text style={s.emptyTitle}>Todav?a no ten?s descargas</Text>
         <Text style={s.dimText}>
-          Las canciones que descargues desde PLAY o Library Crew aparecerán aquí para escuchar sin
-          internet.
+          Cuando guardes canciones desde Play o Library Crew, van a aparecer ac? para escucharlas sin internet.
         </Text>
       </View>
     );
@@ -223,7 +251,12 @@ export default function Descargas() {
 
   return (
     <View style={s.container}>
-      <Text style={s.header}>⬇️ Descargas ({tracks.length})</Text>
+      <View style={s.headerRow}>
+        <View>
+          <Text style={s.header}>Mis descargas</Text>
+          <Text style={s.headerSub}>{tracks.length} {tracks.length === 1 ? 'tema guardado' : 'temas guardados'} para escuchar offline</Text>
+        </View>
+      </View>
       <FlatList
         data={tracks}
         keyExtractor={(t) => t.id}
@@ -233,7 +266,7 @@ export default function Descargas() {
         renderItem={({ item }) => {
           const isPlaying = playingId === item.id;
           return (
-            <View style={s.row}>
+            <View style={[s.row, isPlaying && s.rowActive]}>
               {item.thumb ? (
                 <Image source={{ uri: item.thumb }} style={s.thumb} />
               ) : (
@@ -264,10 +297,10 @@ export default function Descargas() {
 
               <Pressable
                 focusable={true}
-                style={s.btn}
+                style={[s.btn, s.btnPlay]}
                 onPress={() => reproducir(item)}
               >
-                <Text style={{ fontSize: 22 }}>{isPlaying ? '⏸️' : '▶️'}</Text>
+                <Text style={{ fontSize: 18, color: theme.colors.gold }}>{isPlaying ? '?' : '?'}</Text>
               </Pressable>
               <Pressable
                 focusable={true}
@@ -293,29 +326,55 @@ const s = StyleSheet.create({
     padding: 36,
     backgroundColor: theme.colors.bg,
   },
+  headerRow: {
+    paddingHorizontal: 16,
+    paddingTop: 16,
+    paddingBottom: 10,
+    borderBottomWidth: 1,
+    borderBottomColor: theme.colors.border,
+    backgroundColor: theme.colors.bg,
+  },
   header: {
     color: theme.colors.text,
-    fontSize: 18,
-    fontWeight: '700',
-    padding: 16,
-    paddingBottom: 8,
+    fontSize: 22,
+    fontWeight: '800',
+  },
+  headerSub: {
+    color: theme.colors.textDim,
+    fontSize: 12,
+    marginTop: 4,
+  },
+  emptyIconWrap: {
+    width: 88,
+    height: 88,
+    borderRadius: 44,
+    backgroundColor: theme.colors.surface2,
+    borderWidth: 1,
+    borderColor: theme.colors.border,
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginBottom: 16,
   },
   emptyTitle: {
     color: theme.colors.text,
-    fontSize: 18,
-    fontWeight: '600',
+    fontSize: 20,
+    fontWeight: '700',
     marginBottom: 10,
     textAlign: 'center',
   },
-  dimText: { color: theme.colors.textDim, fontSize: 12, textAlign: 'center' },
+  dimText: { color: theme.colors.textDim, fontSize: 13, textAlign: 'center', lineHeight: 20, maxWidth: 320 },
   dimTextInline: { color: theme.colors.textDim, fontSize: 12 },
   row: {
     flexDirection: 'row',
     alignItems: 'center',
-    paddingHorizontal: 12,
-    paddingVertical: 10,
+    paddingHorizontal: 14,
+    paddingVertical: 12,
     borderBottomWidth: 1,
     borderBottomColor: theme.colors.border,
+    gap: 4,
+  },
+  rowActive: {
+    backgroundColor: 'rgba(229,178,31,0.06)',
   },
   thumb: { width: 60, height: 45, borderRadius: 5, marginRight: 10 },
   thumbFallback: {
@@ -334,4 +393,13 @@ const s = StyleSheet.create({
   },
   badgeText: { color: theme.colors.textDim, fontSize: 10 },
   btn: { padding: 10 },
+  btnPlay: {
+    width: 42,
+    height: 42,
+    borderRadius: 21,
+    backgroundColor: 'rgba(229,178,31,0.10)',
+    alignItems: 'center',
+    justifyContent: 'center',
+    padding: 0,
+  },
 });

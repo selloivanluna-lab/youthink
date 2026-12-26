@@ -32,7 +32,7 @@ export default function MiniPlayerGlobal({ onPressExpand, currentTab }: MiniPlay
     });
   }, []);
 
-  const { actual, reproduciendo, playerVisible } = state;
+  const { actual, reproduciendo, playerVisible, pos, dur } = state;
 
   if (playerVisible || !actual) {
     return null;
@@ -40,19 +40,23 @@ export default function MiniPlayerGlobal({ onPressExpand, currentTab }: MiniPlay
 
   const currentActiveTab = state.activeTab || currentTab;
 
-  // Si suena Library Crew y estamos dentro de la pestaña Library Crew,
+  // Si suena Library Crew y estamos dentro de la pesta?a Library Crew,
   // la propia pantalla ya muestra su barra completa con seekbar y ecualizador.
   if (actual.source === 'crew' && currentActiveTab === 'Library Crew') {
     return null;
   }
 
-  // En Web, si la fuente NO es 'crew' ni 'download', el miniplayer de YouTube lo renderiza el portal
-  // persistente de Buscar.tsx para mantener el iframe montado sin duplicar la interfaz.
-  // En cambio en Android nativo, MiniPlayerGlobal es el ÚNICO miniplayer y debe estar visible siempre al minimizar.
-  if (Platform.OS === 'web' && actual.source !== 'crew' && actual.source !== 'download') {
+  // En Descargas, la propia pantalla maneja la reproducci?n local.
+  if (actual.source === 'download' && currentActiveTab === 'Descargas') {
     return null;
   }
 
+  // En Web, si la fuente NO es 'crew' ni 'download', el miniplayer de YouTube lo renderiza el portal
+  // persistente de Buscar.tsx para mantener el iframe montado sin duplicar la interfaz.
+  // En cambio en Android nativo, MiniPlayerGlobal es el ?NICO miniplayer y debe estar visible siempre al minimizar.
+  if (Platform.OS === 'web' && actual.source !== 'crew' && actual.source !== 'download') {
+    return null;
+  }
   // El miniplayer debe flotar POR ENCIMA de la barra de pestañas en cualquier
   // dispositivo: la tab bar mide 49px + el inset inferior del sistema (gestos
   // Android ~24-48px o home indicator de iPhone ~34px). Sin el inset, el
@@ -66,6 +70,8 @@ export default function MiniPlayerGlobal({ onPressExpand, currentTab }: MiniPlay
     if (onPressExpand) onPressExpand();
     playerStore.abrirPlayer();
   };
+
+  const progress = dur > 0 ? Math.max(0, Math.min(1, pos / dur)) : 0;
 
   return (
     <View
@@ -101,12 +107,13 @@ export default function MiniPlayerGlobal({ onPressExpand, currentTab }: MiniPlay
             style={s.thumb}
           />
         ) : (
-          <View style={[s.thumb, { backgroundColor: '#181e26', alignItems: 'center', justifyContent: 'center' }]}>
-            <Text style={{ fontSize: 20 }}>👥</Text>
+          <View style={[s.thumb, s.thumbFallback]}>
+            <Text style={{ fontSize: 20 }}>??</Text>
           </View>
         )}
 
         <View style={s.info}>
+          <Text style={s.nowLabel}>{reproduciendo ? 'SONANDO AHORA' : 'EN PAUSA'}</Text>
           <MarqueeText
             text={actual.title || 'Reproduciendo'}
             style={s.title}
@@ -118,7 +125,7 @@ export default function MiniPlayerGlobal({ onPressExpand, currentTab }: MiniPlay
             </Text>
             {getRating(actual.id) > 0 ? (
               <Text style={{ color: theme.colors.gold, fontSize: 11, fontWeight: '700' }}>
-                ★ {getRating(actual.id)}
+                ? {getRating(actual.id)}
               </Text>
             ) : null}
           </View>
@@ -126,14 +133,14 @@ export default function MiniPlayerGlobal({ onPressExpand, currentTab }: MiniPlay
 
         <Pressable
           focusable={Platform.isTV}
-          style={s.btn}
+          style={s.btnPrimary}
           onPress={(e) => {
             e.stopPropagation?.();
             playerStore.togglePlay();
           }}
           hitSlop={8}
         >
-          <Text style={s.btnIcon}>{reproduciendo ? '⏸' : '▶'}</Text>
+          <Text style={s.btnIcon}>{reproduciendo ? '?' : '?'}</Text>
         </Pressable>
 
         <Pressable
@@ -145,42 +152,58 @@ export default function MiniPlayerGlobal({ onPressExpand, currentTab }: MiniPlay
           }}
           hitSlop={8}
         >
-          <Text style={s.closeIcon}>✕</Text>
+          <Text style={s.closeIcon}>?</Text>
         </Pressable>
       </Pressable>
+      <View style={s.progressTrack}>
+        <View style={[s.progressFill, { width: `${progress * 100}%` }]} />
+      </View>
     </View>
   );
 }
 
 const s = StyleSheet.create({
   container: {
-    backgroundColor: 'rgba(20, 24, 28, 0.96)',
-    borderRadius: 12,
+    backgroundColor: 'rgba(18, 20, 24, 0.97)',
+    borderRadius: 16,
     borderWidth: 1,
-    borderColor: 'rgba(229, 178, 31, 0.35)',
+    borderColor: 'rgba(229, 178, 31, 0.28)',
     shadowColor: '#000',
-    shadowOffset: { width: 0, height: 4 },
-    shadowOpacity: 0.45,
-    shadowRadius: 10,
-    elevation: 8,
+    shadowOffset: { width: 0, height: 8 },
+    shadowOpacity: 0.35,
+    shadowRadius: 16,
+    elevation: 10,
+    overflow: 'hidden',
   },
   touchable: {
     flexDirection: 'row',
     alignItems: 'center',
-    paddingVertical: 6,
-    paddingHorizontal: 8,
+    paddingVertical: 10,
+    paddingHorizontal: 10,
     gap: 10,
   },
   thumb: {
-    width: 44,
-    height: 44,
-    borderRadius: 8,
+    width: 48,
+    height: 48,
+    borderRadius: 10,
     backgroundColor: '#000',
+  },
+  thumbFallback: {
+    backgroundColor: '#181e26',
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   info: {
     flex: 1,
     justifyContent: 'center',
     overflow: 'hidden',
+  },
+  nowLabel: {
+    color: theme.colors.gold,
+    fontSize: 9,
+    fontWeight: '800',
+    letterSpacing: 1,
+    marginBottom: 2,
   },
   title: {
     color: theme.colors.text,
@@ -192,19 +215,41 @@ const s = StyleSheet.create({
     fontSize: 11,
     marginTop: 2,
   },
+  btnPrimary: {
+    width: 40,
+    height: 40,
+    borderRadius: 20,
+    backgroundColor: 'rgba(229,178,31,0.14)',
+    borderWidth: 1,
+    borderColor: 'rgba(229,178,31,0.25)',
+    justifyContent: 'center',
+    alignItems: 'center',
+  },
   btn: {
-    padding: 8,
+    width: 34,
+    height: 34,
+    borderRadius: 17,
     justifyContent: 'center',
     alignItems: 'center',
   },
   btnIcon: {
     color: theme.colors.gold,
-    fontSize: 20,
+    fontSize: 18,
     fontWeight: '800',
+    marginLeft: 1,
   },
   closeIcon: {
     color: theme.colors.textDim,
     fontSize: 16,
     fontWeight: '700',
+  },
+  progressTrack: {
+    height: 3,
+    backgroundColor: 'rgba(255,255,255,0.08)',
+    width: '100%',
+  },
+  progressFill: {
+    height: 3,
+    backgroundColor: theme.colors.gold,
   },
 });

@@ -126,12 +126,18 @@ export default function App() {
             key={initialTab}
             initialRouteName={initialTab}
             screenOptions={{
-              headerStyle: { backgroundColor: theme.colors.surface },
-              headerTitleStyle: { color: theme.colors.text },
+              headerStyle: { backgroundColor: theme.colors.surface, elevation: 0, shadowOpacity: 0, borderBottomWidth: 1, borderBottomColor: theme.colors.border },
+              headerTitleStyle: { color: theme.colors.text, fontSize: 17, fontWeight: '700' },
+              headerTitleAlign: 'center',
               tabBarStyle: {
                 backgroundColor: theme.colors.surface,
                 borderTopColor: theme.colors.border,
+                borderTopWidth: 1,
+                height: Platform.OS === 'ios' ? 88 : 64,
+                paddingBottom: Platform.OS === 'ios' ? 24 : 8,
+                paddingTop: 8,
               },
+              tabBarLabelStyle: { fontSize: 11, fontWeight: '600' },
               tabBarActiveTintColor: theme.colors.gold,
               tabBarInactiveTintColor: theme.colors.textDim,
             }}
@@ -146,7 +152,7 @@ export default function App() {
             <Tab.Screen
               name="Play"
               component={Buscar}
-              options={{ title: 'Play', tabBarLabel: 'Play', tabBarIcon: () => <Text style={{ fontSize: 18 }}>▶️</Text> }}
+              options={{ title: 'Play', tabBarLabel: 'Play', headerShown: false, tabBarIcon: () => <Text style={{ fontSize: 18 }}>▶️</Text> }}
             />
             <Tab.Screen name="Radio" component={Radio} options={{ tabBarIcon: () => <Text>📻</Text> }} />
             <Tab.Screen
