@@ -1,5 +1,6 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { API_URL } from '../config';
+import { supabase } from './supabase';
 
 export const CACHE_YT_ITEMS_PREFIX = 'qp_cache_yt_items_';
 export const CACHE_YT_LISTAS_KEY = 'qp_cache_yt_playlists';
@@ -42,6 +43,33 @@ export function extractYouTubeVideoId(rawId?: string | null, rawUrl?: string | n
   };
 
   return tryExtract(rawId) || tryExtract(rawUrl);
+}
+
+/**
+ * Convierte cualquier error técnico de Google/YouTube en un mensaje breve y
+ * entendible. Nunca se muestra texto de desarrollador (OAuth, tokens, URLs...).
+ */
+export function mensajeAmigableErrorYT(raw?: any, expirado = false): string {
+  if (expirado) return 'Tu conexión con YouTube venció. Tocá «Renovar» para volver a vincularla.';
+  const msg = String(typeof raw === 'string' ? raw : raw?.message || raw || '').toLowerCase();
+  if (!msg || msg === 'sin conexión con youtube') return 'No pudimos conectar con YouTube. Probá de nuevo en un momento.';
+  if (msg.includes('tardó demasiado')) return 'YouTube tardó demasiado en responder. Probá de nuevo.';
+  if (/credential|authentication|unauthenticated|sin token|token|401|invalid_grant|oauth|sign in/.test(msg)) {
+    return 'Tu conexión con YouTube venció. Tocá «Renovar» para volver a vincularla.';
+  }
+  if (/quota|rate limit|429|daily limit/.test(msg)) return 'YouTube limitó las consultas por ahora. Probá más tarde.';
+  if (/403|forbidden|scope|permission/.test(msg)) return 'Falta permiso para acceder a tus listas de YouTube. Tocá «Renovar».';
+  return 'No pudimos actualizar tus listas de YouTube. Probá de nuevo.';
+}
+
+function esErrorDeAutenticacion(status?: number, err?: any): boolean {
+  const msg = String(err?.message || err || '').toLowerCase();
+  return (
+    status === 401 ||
+    err?.code === 401 ||
+    err?.status === 'UNAUTHENTICATED' ||
+    /credential|invalid authentication|unauthenticated|sin token|token|invalid_grant|oauth/i.test(msg)
+  );
 }
 
 function isScopeInsufficientError(status?: number, err?: any): boolean {
@@ -266,16 +294,16 @@ function refrescarListasYouTube(): Promise<ResultadoListasYt> {
           return { listas: resp.data, ok: true };
         }
 
-        const msg = String(resp.error?.message || '').trim();
+        const expirado = esErrorDeAutenticacion(resp.status, resp.error);
         return {
           listas: previas,
           ok: false,
-          error: msg || `No se pudieron obtener las listas de YouTube (HTTP ${resp.status ?? '?'})`,
-          expirado: resp.status === 401 || msg.includes('Sin token'),
+          error: mensajeAmigableErrorYT(resp.error, expirado),
+          expirado,
         };
       } catch (e: any) {
         console.warn('[youtubeAuth] Error al actualizar listas de YouTube:', e);
-        return { listas: previas, ok: false, error: e?.message || 'Error de conexión' };
+        return { listas: previas, ok: false, error: mensajeAmigableErrorYT(e) };
       }
     })().finally(() => {
       listasEnVuelo = null;
@@ -695,18 +723,35 @@ export async function obtenerTokenYouTube(): Promise<string | null> {
 export async function refrescarTokenYouTube(): Promise<string | null> {
   try {
     const refreshToken = await AsyncStorage.getItem('qp_yt_refresh_token');
-    if (!refreshToken) return null;
+    if (refreshToken) {
+      const base = API_URL.replace(/\/+$/, '');
+      const res = await fetch(`${base}/oauth/refresh?refresh_token=${encodeURIComponent(refreshToken)}`);
+      const data = await res.json();
 
-    const base = API_URL.replace(/\/+$/, '');
-    const res = await fetch(`${base}/oauth/refresh?refresh_token=${encodeURIComponent(refreshToken)}`);
-    const data = await res.json();
-
-    if (data.ok && data.access_token) {
-      await AsyncStorage.setItem('qp_yt_access_token', data.access_token);
-      return data.access_token;
+      if (data.ok && data.access_token) {
+        await AsyncStorage.setItem('qp_yt_access_token', data.access_token);
+        return data.access_token;
+      }
     }
   } catch (e) {
-    console.warn('[youtubeAuth] Error al renovar token YouTube:', e);
+    console.warn('[youtubeAuth] Error al renovar token YouTube por backend:', e);
+  }
+
+  // Fallback: Supabase guarda el provider_token de Google al iniciar sesión.
+  // Renovar la sesión suele devolver un access_token de YouTube vigente sin
+  // obligar al usuario a volver a hacer login.
+  try {
+    const { data, error } = await supabase.auth.refreshSession();
+    const tok = data?.session?.provider_token;
+    if (!error && tok) {
+      await AsyncStorage.setItem('qp_yt_access_token', tok);
+      if (data.session.provider_refresh_token) {
+        await AsyncStorage.setItem('qp_yt_refresh_token', data.session.provider_refresh_token);
+      }
+      return tok;
+    }
+  } catch (e) {
+    console.warn('[youtubeAuth] Error al renovar provider_token de Supabase:', e);
   }
   return null;
 }
@@ -728,11 +773,7 @@ export async function ejecutarConTokenYouTube<T>(
   let res = await fn(token);
 
   // Si falló por 401 Unauthorized o credenciales inválidas, renovar y reintentar
-  const es401 =
-    res.status === 401 ||
-    res.error?.code === 401 ||
-    res.error?.status === 'UNAUTHENTICATED' ||
-    String(res.error?.message || '').toLowerCase().includes('credential');
+  const es401 = esErrorDeAutenticacion(res.status, res.error);
 
   if (es401) {
     console.log('[youtubeAuth] Token expirado (401), renovando automáticamente...');

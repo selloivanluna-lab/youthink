@@ -2,7 +2,7 @@
   "expo": {
     "name": "YouThink",
     "slug": "youthink",
-    "version": "0.2.9",
+    "version": "0.2.10",
     "orientation": "default",
     "scheme": "youthink",
     "icon": "./assets/icon.png",
@@ -24,7 +24,7 @@
     },
     "android": {
       "package": "com.quepensabas.youthink",
-      "versionCode": 28,
+      "versionCode": 29,
       "orientation": "default",
       "largeHeap": true,
       "adaptiveIcon": {

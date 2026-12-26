@@ -7,7 +7,7 @@ import { supabase } from '../lib/supabase';
 import { theme } from '../theme';
 import { getPlaylists, getPlaylistItemsDetailed, createPlaylist, deletePlaylist, removeFromPlaylist, Playlist, PlaylistItem } from '../lib/playlists';
 import { useNavigation, useFocusEffect } from '@react-navigation/native';
-import { obtenerItemsPlaylistYouTube, obtenerListasYouTubeDetallado, crearPlaylistYouTube, eliminarItemPlaylistYouTube, verificarPermisoEscrituraYouTube, procesarColaPendienteYouTube } from '../lib/youtubeAuth';
+import { obtenerItemsPlaylistYouTube, obtenerListasYouTubeDetallado, crearPlaylistYouTube, eliminarItemPlaylistYouTube, verificarPermisoEscrituraYouTube, procesarColaPendienteYouTube, refrescarTokenYouTube, mensajeAmigableErrorYT } from '../lib/youtubeAuth';
 import SharePlaylistModal from '../components/SharePlaylistModal';
 import { SharePlaylistPayload } from '../lib/sharePlaylist';
 
@@ -17,6 +17,19 @@ type UserInfo = {
   full_name?: string;
   avatar_url?: string;
 };
+
+// Los mensajes de error de Google/Supabase son técnicos y en inglés.
+// En la app solo mostramos copia clara en español.
+function mensajeAmigable(err: any, fallback: string): string {
+  const raw = String(err?.message || err || '').toLowerCase();
+  if (!raw || raw.includes('network request failed') || raw.includes('fetch failed')) {
+    return 'No pudimos conectar. Revisá tu internet e intentá de nuevo.';
+  }
+  if (/credential|authentication|unauthenticated|oauth|token|401|invalid_grant/.test(raw)) {
+    return 'Tu sesión venció. Volvé a iniciar sesión para continuar.';
+  }
+  return fallback;
+}
 
 export default function Sesion() {
   const navigation = useNavigation();
@@ -36,7 +49,8 @@ export default function Sesion() {
 
   const [nuevaLista, setNuevaLista] = useState('');
   const [creandoLista, setCreandoLista] = useState(false);
-  const [errorListas, setErrorListas] = useState('');
+  const [errorMisListas, setErrorMisListas] = useState('');
+  const [errorListasYT, setErrorListasYT] = useState('');
   const [ytToken, setYtToken] = useState<string | null>(null);
   const [ytTokenExpirado, setYtTokenExpirado] = useState(false);
   const [ytSoloLectura, setYtSoloLectura] = useState(false);
@@ -125,8 +139,20 @@ export default function Sesion() {
       const authUrl = `https://accounts.google.com/o/oauth2/v2/auth?client_id=${GOOGLE_CLIENT_ID}&redirect_uri=${encodeURIComponent(redirectUri)}&response_type=code&scope=${scope}&access_type=offline&prompt=consent&state=${state}`;
       await Linking.openURL(authUrl);
     } catch (e: any) {
-      setError(e?.message || 'Error al conectar con YouTube');
+      setError(mensajeAmigable(e, 'No se pudo conectar con YouTube.'));
     }
+  };
+
+  // Renovación en un toque: primero intenta renovar el token sin abrir navegador;
+  // si no se puede, abre el login de Google para volver a vincular la cuenta.
+  const renovarYouTube = async () => {
+    const nuevo = await refrescarTokenYouTube();
+    if (nuevo) {
+      setYtToken(nuevo);
+      await cargarListasYouTube(nuevo, true);
+      return;
+    }
+    await conectarYouTubeDirecto();
   };
 
   const desconectarYouTube = async () => {
@@ -166,13 +192,13 @@ export default function Sesion() {
   const cargarListasYouTube = async (token: string, force = false) => {
     setCargandoYT(true);
     setYtTokenExpirado(false);
-    setErrorListas('');
+    setErrorListasYT('');
     cargarPerfilGoogle(token);
     try {
       const res = await obtenerListasYouTubeDetallado({ force });
       if (res.error) {
         console.warn('[YT Playlists]', res.error);
-        setErrorListas(res.error);
+        setErrorListasYT(res.error);
         setYtTokenExpirado(!!res.expirado);
       }
       setListasYT(res.listas as Playlist[]);
@@ -186,7 +212,7 @@ export default function Sesion() {
         .catch(() => {});
     } catch (e: any) {
       console.warn('[YT Playlists] Error:', e);
-      setErrorListas(e?.message || 'Error de conexión');
+      setErrorListasYT(mensajeAmigableErrorYT(e));
     }
     setCargandoYT(false);
   };
@@ -218,12 +244,12 @@ export default function Sesion() {
 
   const cargarMisListas = async () => {
     setCargandoPlaylists(true);
-    setErrorListas('');
+    setErrorMisListas('');
     try {
       const data = await getPlaylists();
       setPlaylists(data);
     } catch (e: any) {
-      setErrorListas(e?.message || 'Error al cargar listas');
+      setErrorMisListas(mensajeAmigable(e, 'No se pudieron cargar tus listas.'));
     }
     setCargandoPlaylists(false);
   };
@@ -244,7 +270,7 @@ export default function Sesion() {
       }
     } catch (e: any) {
       if (req !== itemsReqRef.current) return;
-      setErrorItems(e?.message || 'No se pudieron cargar las canciones');
+      setErrorItems(mensajeAmigable(e, 'No se pudieron cargar las canciones'));
     }
     if (req === itemsReqRef.current) setCargandoItems(false);
   };
@@ -455,7 +481,7 @@ export default function Sesion() {
       // En nativo, data.url contiene la URL de Google → la abrimos en el navegador del sistema.
       if (Platform.OS !== 'web' && data?.url) await Linking.openURL(data.url);
     } catch (e: any) {
-      setError(e?.message || 'No se pudo iniciar sesión con Google');
+      setError(mensajeAmigable(e, 'No se pudo iniciar sesión con Google'));
       setSigning(false);
     }
   };
@@ -582,8 +608,8 @@ export default function Sesion() {
 
         {cargandoPlaylists ? (
           <ActivityIndicator color={theme.colors.gold} style={{ marginVertical: 16 }} />
-        ) : errorListas ? (
-          <Text style={[s.err, { marginBottom: 8 }]}>⚠️ {errorListas}</Text>
+        ) : errorMisListas ? (
+          <Text style={[s.err, { marginBottom: 8 }]}>⚠️ {errorMisListas}</Text>
         ) : playlists.length === 0 ? (
           <Text style={s.hint}>Todavía no tenés listas. Escribí un nombre arriba y tocá "➕ Crear" para armar tu primera lista.</Text>
         ) : (
@@ -781,17 +807,21 @@ export default function Sesion() {
         {ytTokenExpirado && (
           <View style={{ backgroundColor: 'rgba(212, 175, 55, 0.15)', borderWidth: 1, borderColor: theme.colors.gold, borderRadius: 8, padding: 10, marginBottom: 12, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
             <View style={{ flex: 1, marginRight: 8 }}>
-              <Text style={{ color: theme.colors.gold, fontWeight: '700', fontSize: 13 }}>⚠️ Sesión de YouTube caducada</Text>
-              <Text style={{ color: theme.colors.textDim, fontSize: 11, marginTop: 2 }}>Renovala en un toque para actualizar tus listas.</Text>
+              <Text style={{ color: theme.colors.gold, fontWeight: '700', fontSize: 13 }}>🔄 Volvé a conectar YouTube</Text>
+              <Text style={{ color: theme.colors.textDim, fontSize: 11, marginTop: 2 }}>Un toque renueva tu sesión y actualiza tus listas.</Text>
             </View>
             <Pressable
               style={{ backgroundColor: theme.colors.gold, paddingVertical: 6, paddingHorizontal: 12, borderRadius: 6 }}
-              onPress={conectarYouTubeDirecto}
+              onPress={renovarYouTube}
             >
               <Text style={{ color: '#111', fontWeight: '800', fontSize: 12 }}>Renovar</Text>
             </Pressable>
           </View>
         )}
+
+        {!!errorListasYT && !ytTokenExpirado ? (
+          <Text style={[s.err, { marginBottom: 8 }]}>⚠️ {errorListasYT}</Text>
+        ) : null}
 
         {!ytToken ? (
           <View>
