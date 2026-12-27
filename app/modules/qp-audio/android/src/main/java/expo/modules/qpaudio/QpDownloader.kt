@@ -12,30 +12,39 @@ class QpDownloader : Downloader() {
 
   override fun execute(request: Request): Response {
     val conn = URL(request.url()).openConnection() as HttpURLConnection
-    conn.requestMethod = request.httpMethod()
-    conn.connectTimeout = 8000
-    conn.readTimeout = 15000
-    conn.instanceFollowRedirects = true
+    try {
+      conn.requestMethod = request.httpMethod()
+      // Tiempos acotados: una extracción colgada no debe bloquear el hilo de
+      // reproducción (antes 8s + 15s podían superar el timeout de la app).
+      conn.connectTimeout = 5000
+      conn.readTimeout = 9000
+      conn.instanceFollowRedirects = true
+      conn.useCaches = false
 
-    for ((key, values) in request.headers()) {
-      for (value in values) conn.addRequestProperty(key, value)
+      for ((key, values) in request.headers()) {
+        // Dejamos que HttpURLConnection negocie y descomprima gzip por su cuenta.
+        if (key.equals("Accept-Encoding", ignoreCase = true)) continue
+        for (value in values) conn.addRequestProperty(key, value)
+      }
+      if (conn.getRequestProperty("User-Agent") == null) {
+        conn.setRequestProperty("User-Agent", USER_AGENT)
+      }
+
+      val data = request.dataToSend()
+      if (data != null) {
+        conn.doOutput = true
+        conn.outputStream.use { it.write(data) }
+      }
+
+      val code = conn.responseCode
+      val stream = if (code >= 400) conn.errorStream else conn.inputStream
+      val body = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: ""
+      val headers = conn.headerFields.filterKeys { it != null }
+
+      return Response(code, conn.responseMessage, headers, body, conn.url.toString())
+    } finally {
+      try { conn.disconnect() } catch (_: Throwable) {}
     }
-    if (conn.getRequestProperty("User-Agent") == null) {
-      conn.setRequestProperty("User-Agent", USER_AGENT)
-    }
-
-    val data = request.dataToSend()
-    if (data != null) {
-      conn.doOutput = true
-      conn.outputStream.use { it.write(data) }
-    }
-
-    val code = conn.responseCode
-    val stream = if (code >= 400) conn.errorStream else conn.inputStream
-    val body = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: ""
-    val headers = conn.headerFields.filterKeys { it != null }
-
-    return Response(code, conn.responseMessage, headers, body, conn.url.toString())
   }
 
   companion object {

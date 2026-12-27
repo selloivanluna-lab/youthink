@@ -312,6 +312,13 @@ export default function Buscar() {
     if (!item?.id) return;
     // Si la pista activa cambió antes del fallback, descartar para no superponer audio
     if (currentTrackIdRef.current && item.id !== currentTrackIdRef.current) return;
+    // En Android con el motor nativo disponible, el modo audio NUNCA cae al
+    // WebView: el embed de YouTube dentro de la app suele fallar (errores
+    // 150/153 o verificación de bots) y dejaba la reproducción colgada en un
+    // reproductor que tampoco funcionaba. Ahí reintentamos con audio nativo.
+    if (Platform.OS === 'android' && NATIVE_AUDIO && audioRef.current && modoRef.current === 'audio') {
+      return;
+    }
     try { native.pause(); native.stop(); } catch (_) {}
     try { player.pause(); } catch (_) {}
     const cleanId = (item.id || '').trim().replace(/^.*[?&]v=/, '').split('&')[0].split('?')[0];
@@ -819,48 +826,79 @@ export default function Buscar() {
     siguienteRef.current(true);
   }
 
-  // Fallo al reproducir: reintenta la misma canción, luego prueba el embed de
-  // YouTube (sin saltear la canción elegida) y recién ahí pasa a la siguiente.
+  // Fallo al reproducir: reintenta UNA vez la misma canción con una resolución
+  // fresca (en Android siempre por el motor nativo, nunca WebView) y, si vuelve
+  // a fallar, avanza de verdad al siguiente tema con un aviso claro.
   const falloRef = useRef<{ id: string; intentos: number; pendiente: boolean }>({ id: '', intentos: 0, pendiente: false });
   const manejarFalloRef = useRef<(motivo: string, trackId?: string) => void>(() => {});
+  // Cortes de stream en canciones largas: cuántas veces reanudamos sin saltear.
+  const streamResumeRef = useRef<{ id: string; count: number }>({ id: '', count: 0 });
+
   function manejarFalloPista(motivo: string, trackId?: string) {
     const id = String(trackId || currentTrackIdRef.current || '').trim();
     if (!id || id !== currentTrackIdRef.current) return;
     const f = falloRef.current;
-    if (f.pendiente) return; // ya hay una recarga en curso para esta pista
-    if (f.id === id && f.intentos >= 2) {
+    if (f.pendiente && f.id === id) return; // ya hay un reintento programado para esta pista
+    const intentosPrevios = f.id === id ? f.intentos : 0;
+    const maxIntentos = 1;
+    if (intentosPrevios >= maxIntentos) {
+      // Reintentos agotados: pasar al siguiente (sin que "repetir 1" ni el
+      // guard anti-duplicados de fin de pista lo impidan).
       falloRef.current = { id: '', intentos: 0, pendiente: false };
-      setError(`No se pudo reproducir (${motivo}). Pasando a la siguiente…`);
-      setTimeout(() => avanzarPorFin(id), 800);
-      return;
-    }
-    if (f.id === id && f.intentos === 1) {
-      falloRef.current = { id, intentos: 2, pendiente: false };
-      const tr = actualRef.current;
-      if (tr && audioRef.current && NATIVE_AUDIO) {
-        setError(`El audio directo falló (${motivo}). Abriendo YouTube en la app…`);
-        setTimeout(() => {
-          if (currentTrackIdRef.current === id && actualRef.current?.id === id) {
-            usarWebView(actualRef.current);
-          }
-        }, 300);
-      } else {
+      const c = colaRef.current;
+      const i = idxRef.current;
+      const haySiguiente =
+        i + 1 < c.length ||
+        (repeatRef.current === 'all' && c.length > 0) ||
+        (autoExtenderRef.current && recomendacionesRef.current.length > 0);
+      if (haySiguiente) {
         setError(`No se pudo reproducir (${motivo}). Pasando a la siguiente…`);
-        setTimeout(() => avanzarPorFin(id), 800);
+        setTimeout(() => {
+          if (currentTrackIdRef.current !== id) return;
+          finGuardRef.current = { id: '', at: 0 };
+          finDisparadoRef.current = true;
+          try { borrarProgreso(id); } catch (_) {}
+          // auto=false: avance forzado; no dispara "repetir 1" ni la radio al terminar.
+          siguienteRef.current(false);
+        }, 900);
+      } else {
+        setReproduciendo(false);
+        setNativeResolving(false);
+        setNativeBuffering(false);
+        setError(`No se pudo reproducir (${motivo}).`);
+        try { if (usarNativoRef.current) { native.pause(); native.stop(); } } catch (_) {}
+        try { if (Platform.OS === 'web') player.pause(); } catch (_) {}
       }
       return;
     }
-    falloRef.current = { id, intentos: 1, pendiente: true };
-    setError(`No se pudo reproducir (${motivo}). Recargando en 3 s…`);
+    const intento = intentosPrevios + 1;
+    falloRef.current = { id, intentos: intento, pendiente: true };
+    const espera = intento === 1 ? 1200 : 2500;
+    setError(`No se pudo reproducir (${motivo}). Reintentando…`);
     setTimeout(() => {
+      if (falloRef.current.id !== id) return;
       falloRef.current = { ...falloRef.current, pendiente: false };
       if (currentTrackIdRef.current !== id || !actualRef.current) return;
       setError(null);
       aplicar(actualRef.current, audioRef.current, idxRef.current, true);
-    }, 3000);
+    }, espera);
   }
 
   manejarFalloRef.current = manejarFalloPista;
+
+  // Reintento manual (botón "Reintentar" o play tras un error): resetea el
+  // presupuesto de fallos y arranca con una resolución nueva desde la posición guardada.
+  function reintentarActual() {
+    const tr = actualRef.current;
+    if (!tr) return;
+    falloRef.current = { id: '', intentos: 0, pendiente: false };
+    streamResumeRef.current = { id: tr.id, count: 0 };
+    setError(null);
+    setMediaUri(null);
+    setAudioTimeout(false);
+    if (audioTimeoutRef.current) { clearTimeout(audioTimeoutRef.current); audioTimeoutRef.current = null; }
+    aplicar(tr, audioRef.current, idxRef.current, true);
+  }
 
   // Reinicia la canción actual desde 0 (para "Repetir 1").
   function reiniciarActual() {
@@ -936,7 +974,12 @@ export default function Buscar() {
     if (!NATIVE_AUDIO || !QpAudio || typeof (QpAudio as any).addListener !== 'function') return;
     try {
       const sub = (QpAudio as any).addListener('onPlaybackState', (st: any) => {
-        // Eventos de botones multimedia Bluetooth (Next / Prev / Doble-click)
+        // Si lo que está sonando es de Library Crew o Descargas, Buscar.tsx no
+        // debe intervenir (ni siquiera con los botones next/prev de la notificación).
+        const actualStore = playerStore.getState().actual;
+        if (actualStore?.source === 'crew' || actualStore?.source === 'download') return;
+
+        // Eventos de botones multimedia Bluetooth / notificación (Next / Prev / doble click)
         if (st.action === 'next') {
           siguienteRef.current(true);
           return;
@@ -948,10 +991,6 @@ export default function Buscar() {
 
         if (modoRef.current !== 'audio') return;
 
-        // Si lo que está sonando en playerStore es de Library Crew o Descargas, Buscar.tsx no debe intervenir
-        const actualStore = playerStore.getState().actual;
-        if (actualStore?.source === 'crew' || actualStore?.source === 'download') return;
-
         // Ignorar eventos que llegan tarde de la pista anterior (mediaId distinto).
         const evId = st.mediaId ? String(st.mediaId) : '';
         if (evId && currentTrackIdRef.current && evId !== currentTrackIdRef.current) return;
@@ -961,43 +1000,61 @@ export default function Buscar() {
         if (typeof st.isPlaying === 'boolean') setReproduciendo(st.isPlaying);
         if (isFinite(st.position) && st.position >= 0) {
           setPos(st.position);
+          posRef.current = st.position;
         }
-        if (isFinite(st.duration) && st.duration > 0) setDur(st.duration);
+        if (isFinite(st.duration) && st.duration > 0) {
+          setDur(st.duration);
+          durRef.current = st.duration;
+        }
         setNativeBuffering(Boolean(st.buffering));
-        setNativeResolving(Boolean(st.resolving));
+        // pushState() no trae `resolving`: no pisar el estado de extracción con false.
+        if (typeof st.resolving === 'boolean') setNativeResolving(st.resolving);
+        if (st.isPlaying) {
+          // Empezó a sonar: cancelamos el aviso de "tiempo de espera agotado".
+          if (audioTimeoutRef.current) { clearTimeout(audioTimeoutRef.current); audioTimeoutRef.current = null; }
+          setAudioTimeout(false);
+        }
+        if (st.isPlaying && Number(st.position || 0) > 5) {
+          // Sonó estable más de 5 s: si más adelante se corta, vuelve a tener
+          // su reintento disponible (y reiniciamos el contador de cortes).
+          if (falloRef.current.id === currentTrackIdRef.current && !falloRef.current.pendiente) {
+            falloRef.current = { id: '', intentos: 0, pendiente: false };
+          }
+          streamResumeRef.current = { id: '', count: 0 };
+        }
         if (st.error) {
           manejarFalloRef.current(String(st.error).slice(0, 80));
         }
         // Fin natural de la pista: NO adelantamos por "crossover" (cortaba el
         // último segundo). ExoPlayer avisa `ended` cuando termina de verdad.
         // Guard: algunos streams inválidos pasan a ENDED sin haber sonado; en ese
-        // caso NO salteamos el tema (era el "carga pero se saltea sola"), usamos
-        // el fallback de WebView solo si la pista sigue activa.
+        // caso NO salteamos el tema ni caemos al WebView: reintentamos con el
+        // motor nativo (resolución fresca) y, si persiste, se pasa al siguiente.
         if (st.ended) {
           const ppos = Number(st.position || 0);
           const pdur = Number(st.duration || 0);
           const dEsperada = Math.max(pdur, durRef.current || 0, actualRef.current?.duration || 0);
-          const terminoDeVerdad = dEsperada > 0 ? (ppos >= dEsperada - 6) : false;
+          const conDuracion = dEsperada > 0;
+          // Sin duración conocida, haber sonado más de 15 s ya cuenta como final real.
+          const terminoDeVerdad = conDuracion ? (ppos >= dEsperada - 6) : (ppos > 15);
+          const tr = actualRetryRef.current;
           if (terminoDeVerdad) {
             avanzarPorFin(evId);
-          } else if (dEsperada > 30 && ppos < dEsperada - 20) {
-            // Fin prematuro por corte de stream HTTP en audios largos: reanudar inmediatamente en la posición actual
-            const tr = actualRetryRef.current;
+          } else if (conDuracion && dEsperada > 30 && ppos < dEsperada - 20) {
+            // Corte de stream HTTP en un audio largo: reanudar en la posición actual
+            // con una URL nueva (si se corta una y otra vez sin avanzar, es fallo real).
             if (tr && !tvRef.current && tr.id === currentTrackIdRef.current) {
-              native.play(tr.id, tr.title, tr.channel || '', tr.thumb || '', ppos).catch(() => {});
+              if (streamResumeRef.current.id !== tr.id) streamResumeRef.current = { id: tr.id, count: 0 };
+              if (streamResumeRef.current.count < 3) {
+                streamResumeRef.current.count++;
+                native.play(tr.id, tr.title, tr.channel || '', tr.thumb || '', Math.max(0, ppos - 1)).catch(() => {});
+              } else {
+                manejarFalloRef.current('el audio se cortó antes de terminar', tr.id);
+              }
             }
           } else {
-            const tr = actualRetryRef.current;
-            if (tr && !tvRef.current && tr.id === currentTrackIdRef.current) {
-              if (fallbackWebViewTimerRef.current) clearTimeout(fallbackWebViewTimerRef.current);
-              const seqFallo = playSeqRef.current;
-              fallbackWebViewTimerRef.current = setTimeout(() => {
-                if (seqFallo !== playSeqRef.current) return;
-                if (tr.id === currentTrackIdRef.current) {
-                  try { usarWebView(tr); } catch (_) {}
-                }
-              }, 300);
-            }
+            // Terminó antes de tiempo sin haber sonado (stream inválido).
+            manejarFalloRef.current('la pista terminó antes de sonar', evId || undefined);
           }
         }
       });
@@ -2037,13 +2094,11 @@ export default function Buscar() {
       if (NATIVE_AUDIO && QpAudio) {
         setMediaUri('native:' + actual.id);
         setError(null);
-        native.play(actual.id, actual.title, actual.channel || '', actual.thumb || '').then(() => {
-          if (currentPos > 2) {
-            setTimeout(() => { try { native.seek(currentPos); } catch (_) {} }, 450);
-          }
-        }).catch(() => {
-          if (actual) usarWebView(actual);
-        });
+        setNativeResolving(true);
+        // Pasamos la posición directamente al reproductor: antes se hacía un seek
+        // a los 450 ms que llegaba antes de que el audio estuviera resuelto.
+        native.play(actual.id, actual.title, actual.channel || '', actual.thumb || '', currentPos > 2 ? currentPos : 0)
+          .catch(() => { setNativeResolving(false); setError('No se pudo cambiar al modo audio. Probá de nuevo.'); });
       } else {
         usarWebView(actual);
       }
@@ -2270,6 +2325,7 @@ async function buscar(tipo?: 'all' | 'videos' | 'songs' | 'playlists', mas = fal
     setAudioTimeout(false);
 
     currentTrackIdRef.current = item.id;
+    streamResumeRef.current = { id: item.id, count: 0 };
     hasStartedPlayingCurrentTrackRef.current = false;
     finDisparadoRef.current = false;
     crossoverFadingRef.current = false;
@@ -2469,13 +2525,29 @@ async function buscar(tipo?: 'all' | 'videos' | 'songs' | 'playlists', mas = fal
         if (isAudio) {
           setMediaUri('native:' + item.id);
           setError(null);
-          await native.setEq(eqRef.current);
-          if (autoPlay && !tvRef.current) await native.play(item.id, item.title, item.channel || '', item.thumb || '', startSec);
-          if (audioTimeoutRef.current) { clearTimeout(audioTimeoutRef.current); audioTimeoutRef.current = null; }
+          try {
+            await native.setEq(eqRef.current);
+            if (autoPlay && !tvRef.current) {
+              setNativeResolving(true);
+              await native.play(item.id, item.title, item.channel || '', item.thumb || '', startSec);
+            }
+            // Si no se pidió play (p. ej. se transmite al TV), no dejamos un
+            // watchdog que luego muestre "Tiempo de espera agotado" sin motivo.
+            if (!autoPlay || tvRef.current) {
+              if (audioTimeoutRef.current) { clearTimeout(audioTimeoutRef.current); audioTimeoutRef.current = null; }
+            }
+          } catch (e: any) {
+            if (seq !== playSeqRef.current) return;
+            setNativeResolving(false);
+            // El servicio nativo no respondió (p. ej. recién reiniciado): reintentar
+            // por el mismo motor nativo; nunca abrir el WebView en modo audio.
+            manejarFalloRef.current('el reproductor no respondió');
+          }
           return;
         }
         try {
           const v = await QpAudio.resolveVideo(item.id);
+          if (seq !== playSeqRef.current) return;
           if (v && v.url) {
             setMediaUri(v.url);
             mediaUriRef.current = v.url;
@@ -2492,17 +2564,28 @@ async function buscar(tipo?: 'all' | 'videos' | 'songs' | 'playlists', mas = fal
             return;
           }
         } catch (_) {
-          // Si NewPipe no puede resolver este video, seguimos con el WebView.
+          // Si NewPipe no puede resolver el video, seguimos con el WebView (modo video).
         }
       }
 
-      // 2) Sin módulo nativo (o NewPipe falló): WebView con el embed oficial de
-      //    YouTube. Nunca usamos /api/audio ni /api/clip para reproducir: el
-      //    backend en la nube está bloqueado por YouTube y colgaba la app.
+      // 2) Modo audio en Android con motor nativo: jamás caer al WebView (el
+      //    embed de YouTube falla dentro de la app y quedaba colgado). Se avisa
+      //    para reintentar por el motor nativo.
+      if (NATIVE_AUDIO && isAudio) {
+        manejarFalloRef.current('no se pudo iniciar el audio');
+        return;
+      }
+
+      // 3) Sin módulo nativo (iOS) o modo video con fallo de resolución: WebView
+      //    con el embed oficial de YouTube.
       usarWebView(item);
     } catch (e: any) {
-      // Último recurso: WebView con el embed de YouTube.
-      usarWebView(item);
+      if (NATIVE_AUDIO && isAudio) {
+        manejarFalloRef.current('no se pudo iniciar el audio');
+      } else {
+        // Último recurso (video / iOS): WebView con el embed de YouTube.
+        usarWebView(item);
+      }
     }
   }
 
@@ -2532,6 +2615,9 @@ async function buscar(tipo?: 'all' | 'videos' | 'songs' | 'playlists', mas = fal
 
   function reproducir(lista: YtResult[], idx: number, audio: boolean = audioRef.current, autoExtender = false, radioAlTerminar = false) {
     if (!lista.length) return;
+    // Reproducción pedida por el usuario: presupuesto de reintentos limpio.
+    falloRef.current = { id: '', intentos: 0, pendiente: false };
+    streamResumeRef.current = { id: '', count: 0 };
     const targetItem = lista[idx] || lista[0];
     const esVideoItem = (searchType === 'videos') && audio !== true;
     const isAudio = esVideoItem ? false : (typeof audio === 'boolean' ? audio : audioRef.current);
@@ -2838,6 +2924,10 @@ async function buscar(tipo?: 'all' | 'videos' | 'songs' | 'playlists', mas = fal
       if (reproduciendo) {
         await native.pause();
         setReproduciendo(false);
+      } else if (error || audioTimeout) {
+        // Tras un error el player quedó sobre un enlace vencido: reintentar con
+        // una resolución nueva en vez de reanudar el mismo stream roto.
+        reintentarActual();
       } else {
         await native.resume();
         setReproduciendo(true);
@@ -2929,11 +3019,9 @@ async function buscar(tipo?: 'all' | 'videos' | 'songs' | 'playlists', mas = fal
         try { player.pause(); } catch (_) {}
         try { webViewCmd("var v=document.querySelector('video'); if(v){v.pause(); v.src='';}"); } catch (_) {}
         setWebEmbedUri(null);
-        native.play(actual.id, actual.title, actual.channel || '', actual.thumb || '').then(() => {
-          if (currentPos > 2) {
-            setTimeout(() => { try { native.seek(currentPos); } catch (_) {} }, 450);
-          }
-        }).catch(() => {});
+        setNativeResolving(true);
+        native.play(actual.id, actual.title, actual.channel || '', actual.thumb || '', currentPos > 2 ? currentPos : 0)
+          .catch(() => { setNativeResolving(false); setError('No se pudo continuar el audio en segundo plano.'); });
       }
     }
     setPlayerVisible(false);
@@ -3659,14 +3747,28 @@ Contá algo interesante: curiosidades del artista, contexto del álbum, hito his
 
             <Text style={s.audioTitle} numberOfLines={2}>{actual?.title}</Text>
             <Text style={s.audioSub}>{actual?.channel}</Text>
-            {!mediaUri || (usarNativo && (nativeResolving || nativeBuffering) && !reproduciendo) ? (
-              error || audioTimeout ? (
+            {error && (!reproduciendo || audioTimeout || nativeResolving || nativeBuffering || !mediaUri) ? (
+              // Los errores de reproducción deben verse aunque el motor nativo ya
+              // haya marcado un mediaUri (antes quedaban ocultos y parecía colgado).
+              <View style={{ alignItems: 'center', gap: 10, marginTop: 10 }}>
+                <Text style={s.audioErr}>{error}</Text>
+                {actual ? (
+                  <Pressable focusable={true}
+                    style={[s.updateBtn, { paddingHorizontal: 16 }]}
+                    onPress={reintentarActual}
+                  >
+                    <Text style={s.updateBtnText}>🔄 Reintentar</Text>
+                  </Pressable>
+                ) : null}
+              </View>
+            ) : !mediaUri || (usarNativo && (nativeResolving || nativeBuffering) && !reproduciendo) ? (
+              audioTimeout ? (
                 <View style={{ alignItems: 'center', gap: 10, marginTop: 10 }}>
-                  <Text style={s.audioErr}>{error || 'Tiempo de espera agotado'}</Text>
+                  <Text style={s.audioErr}>Tiempo de espera agotado</Text>
                   {actual ? (
                     <Pressable focusable={true}
                       style={[s.updateBtn, { paddingHorizontal: 16 }]}
-                      onPress={() => { setError(null); setMediaUri(null); setAudioTimeout(false); if (audioTimeoutRef.current) { clearTimeout(audioTimeoutRef.current); audioTimeoutRef.current = null; } aplicar(actual, soloAudio, idxRef.current, true); }}
+                      onPress={reintentarActual}
                     >
                       <Text style={s.updateBtnText}>🔄 Reintentar</Text>
                     </Pressable>
@@ -3797,7 +3899,7 @@ Contá algo interesante: curiosidades del artista, contexto del álbum, hito his
           <View style={s.qRow}>
             <Pressable focusable={true}
               style={{ flexDirection: 'row', alignItems: 'center', gap: 10, flex: 1 }}
-              onPress={() => aplicar(item, soloAudio, realIdx, true)}
+              onPress={() => { falloRef.current = { id: '', intentos: 0, pendiente: false }; aplicar(item, soloAudio, realIdx, true); }}
             >
               <Image source={{ uri: item.thumb }} style={s.qThumb} />
               <View style={{ flex: 1 }}>
@@ -3833,7 +3935,7 @@ Contá algo interesante: curiosidades del artista, contexto del álbum, hito his
                 </Pressable>
               </View>
             ) : (
-              <Pressable focusable={true} onPress={() => aplicar(item, soloAudio, realIdx, true)} style={{ padding: 6 }}>
+              <Pressable focusable={true} onPress={() => { falloRef.current = { id: '', intentos: 0, pendiente: false }; aplicar(item, soloAudio, realIdx, true); }} style={{ padding: 6 }}>
                 <Text style={s.play}>▶</Text>
               </Pressable>
             )}

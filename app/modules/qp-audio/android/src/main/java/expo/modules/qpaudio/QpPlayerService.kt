@@ -102,6 +102,14 @@ class QpPlayerService : MediaSessionService() {
       .setAllowCrossProtocolRedirects(true)
       .setConnectTimeoutMs(8000)
       .setReadTimeoutMs(15000)
+      // YouTube valida estos headers en algunos streams; sin ellos el enlace
+      // de audio puede devolver 403 aunque se haya resuelto bien.
+      .setDefaultRequestProperties(
+        mapOf(
+          "Referer" to "https://www.youtube.com/",
+          "Origin" to "https://www.youtube.com"
+        )
+      )
 
     val exo = ExoPlayer.Builder(this)
       .setMediaSourceFactory(DefaultMediaSourceFactory(http))
@@ -111,28 +119,51 @@ class QpPlayerService : MediaSessionService() {
     exo.addListener(object : Player.Listener {
       override fun onIsPlayingChanged(isPlaying: Boolean) {
         if (isPlaying) {
-          errorRetry = 0
+          // La música suena: si se mantiene estable, renovamos el presupuesto de
+          // reintentos (un corte tras varios minutos merece un reintento nuevo).
+          main.removeCallbacks(resetRetriesRunnable)
+          if (playerErrorRetries > 0) main.postDelayed(resetRetriesRunnable, 20000)
           ticker.run()
         } else { main.removeCallbacks(ticker); pushState() }
       }
       override fun onPlaybackStateChanged(playbackState: Int) { pushState() }
       override fun onAudioSessionIdChanged(audioSessionId: Int) { attachEq(audioSessionId) }
       override fun onPlayerError(error: PlaybackException) {
-        // Un stream puede devolver 403/410 aunque se haya resuelto hace segundos.
-        // Re-resolvemos una vez antes de avisar al JS para no cortar el play.
+        // Un stream puede devolver 403/410 aunque se haya resuelto hace segundos
+        // (enlace vencido o bloqueado). Re-resolvemos y reintentamos, pero con un
+        // presupuesto ACOTADO: antes playVideo() reseteaba el contador y el
+        // reproductor entraba en un bucle infinito que nunca avisaba a la app.
         val req = lastPlayRequest
-        if (req != null && errorRetry < 1) {
-          errorRetry++
+        val reqId = currentRequestId.get()
+        if (req != null && playerErrorRetries < MAX_PLAYER_ERROR_RETRIES) {
+          playerErrorRetries++
+          val posSec = ((player?.currentPosition ?: 0L).coerceAtLeast(0L)) / 1000.0
+          val resumeAt = if (posSec > 1.0) posSec else req.startPositionSeconds
+          QpEvents.push(
+            mapOf(
+              "resolving" to true,
+              "buffering" to true,
+              "isPlaying" to false,
+              "mediaId" to req.videoId,
+              "error" to null
+            )
+          )
+          val delayMs = if (playerErrorRetries <= 1) 600L else 1500L
           main.postDelayed({
-            playVideo(req.videoId, req.title, req.artist, req.artworkUri, req.startPositionSeconds)
-          }, 400)
+            // Si el usuario ya pidió otro tema, este reintento se descarta.
+            if (reqId == currentRequestId.get()) {
+              playVideo(req.videoId, req.title, req.artist, req.artworkUri, resumeAt, isRetry = true)
+            }
+          }, delayMs)
           return
         }
         QpEvents.push(
           mapOf(
             "resolving" to false,
             "buffering" to false,
-            "error" to (error.message ?: "Error de reproducción")
+            "isPlaying" to false,
+            "mediaId" to (req?.videoId ?: ""),
+            "error" to mensajeErrorReproduccion(error)
           )
         )
       }
@@ -250,18 +281,73 @@ class QpPlayerService : MediaSessionService() {
     super.onDestroy()
   }
 
+  private companion object {
+    const val MAX_PLAYER_ERROR_RETRIES = 2
+  }
+
   private val currentRequestId = java.util.concurrent.atomic.AtomicLong(0)
   private data class PlayRequest(
     val videoId: String, val title: String, val artist: String,
     val artworkUri: String, val startPositionSeconds: Double
   )
   private var lastPlayRequest: PlayRequest? = null
-  private var errorRetry = 0
+  private var playerErrorRetries = 0
+  private val resetRetriesRunnable = Runnable { playerErrorRetries = 0 }
 
-  fun playVideo(videoId: String, title: String, artist: String = "", artworkUri: String? = "", startPositionSeconds: Double = 0.0) {
+  // Convierte un error técnico de Media3 en un motivo corto y entendible.
+  private fun mensajeErrorReproduccion(error: PlaybackException): String {
+    val code = error.errorCode
+    val raw = ((error.cause?.message ?: "") + " " + (error.message ?: "")).lowercase()
+    return when {
+      code == PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS ||
+        raw.contains("403") || raw.contains("410") || raw.contains("forbidden") ->
+        "enlace de audio caducado"
+      code == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT ||
+        code == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED ||
+        raw.contains("timeout") || raw.contains("timed out") || raw.contains("failed to connect") ->
+        "conexión inestable con YouTube"
+      code == PlaybackException.ERROR_CODE_IO_FILE_NOT_FOUND || raw.contains("404") ->
+        "audio no disponible"
+      code == PlaybackException.ERROR_CODE_DECODER_INIT_FAILED ||
+        code == PlaybackException.ERROR_CODE_DECODING_FAILED ->
+        "formato de audio no compatible"
+      raw.contains("cleartext") && raw.contains("not permitted") ->
+        "conexión no permitida"
+      else -> "error del reproductor"
+    }
+  }
+
+  // Motivo corto para fallos de extracción (NewPipe / red).
+  private fun mensajeErrorExtraccion(e: Exception): String {
+    val raw = (e.message ?: "").lowercase()
+    return when {
+      raw.contains("captcha") || raw.contains("rechaz") || raw.contains("sign in") ->
+        "verificación de YouTube"
+      raw.contains("403") || raw.contains("forbidden") ->
+        "YouTube bloqueó la extracción"
+      raw.contains("404") || raw.contains("not found") || raw.contains("unavailable") ||
+        raw.contains("sin streams") ->
+        "tema no disponible"
+      raw.contains("age") || raw.contains("restricted") ->
+        "tema con restricción de edad"
+      raw.contains("country") || raw.contains("region") || raw.contains("blocked") ||
+        raw.contains("not available in your") ->
+        "no disponible en tu región"
+      raw.contains("timeout") || raw.contains("timed out") || raw.contains("connect") ||
+        raw.contains("network") || raw.contains("unable to resolve") || raw.contains("host") ->
+        "sin conexión con YouTube"
+      else -> "error al extraer el audio"
+    }
+  }
+
+  fun playVideo(videoId: String, title: String, artist: String = "", artworkUri: String? = "", startPositionSeconds: Double = 0.0, isRetry: Boolean = false) {
     val reqId = currentRequestId.incrementAndGet()
     lastPlayRequest = PlayRequest(videoId, title, artist, artworkUri ?: "", startPositionSeconds)
-    errorRetry = 0
+    if (!isRetry) {
+      // Nueva reproducción pedida por el usuario/app: presupuesto de reintentos limpio.
+      playerErrorRetries = 0
+      main.removeCallbacks(resetRetriesRunnable)
+    }
     val startMs = if (startPositionSeconds > 0) (startPositionSeconds * 1000).toLong() else 0L
     // Detener y limpiar inmediatamente cualquier reproducción previa para evitar audios simultáneos
     main.post {
@@ -302,7 +388,7 @@ class QpPlayerService : MediaSessionService() {
     }
 
     val timedOut = AtomicBoolean(false)
-    QpEvents.push(mapOf("resolving" to true, "buffering" to true, "isPlaying" to false, "error" to null))
+    QpEvents.push(mapOf("resolving" to true, "buffering" to true, "isPlaying" to false, "error" to null, "mediaId" to videoId))
 
     val timeout = Runnable {
       if (timedOut.compareAndSet(false, true)) {
@@ -312,7 +398,8 @@ class QpPlayerService : MediaSessionService() {
               "resolving" to false,
               "buffering" to false,
               "isPlaying" to false,
-              "error" to "La extracción tardó demasiado. Probá de nuevo."
+              "mediaId" to videoId,
+              "error" to "tiempo de espera agotado"
             )
           )
         }
@@ -322,6 +409,8 @@ class QpPlayerService : MediaSessionService() {
 
     io.execute {
       try {
+        // Si mientras tanto el usuario pidió otro tema, no gastamos una extracción.
+        if (reqId != currentRequestId.get() || timedOut.get()) return@execute
         val r = QpResolver.resolveAudio(videoId)
         if (timedOut.get() || reqId != currentRequestId.get()) return@execute
         main.post {
@@ -346,7 +435,7 @@ class QpPlayerService : MediaSessionService() {
           }
           p.setPlaybackSpeed(QpBridge.playbackSpeed)
           p.prepare()
-          QpEvents.push(mapOf("resolving" to false))
+          QpEvents.push(mapOf("resolving" to false, "mediaId" to videoId))
           p.play()
           updateForegroundNotification(title.ifEmpty { r.title }, artist)
           pushState()
@@ -358,7 +447,9 @@ class QpPlayerService : MediaSessionService() {
           mapOf(
             "resolving" to false,
             "buffering" to false,
-            "error" to (e.message ?: "No se pudo resolver el audio")
+            "isPlaying" to false,
+            "mediaId" to videoId,
+            "error" to mensajeErrorExtraccion(e)
           )
         )
       }

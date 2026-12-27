@@ -23,7 +23,8 @@ android {
 
 dependencies {
   // Extractor de NewPipe (GPL-3, uso personal). Versión verificada en JitPack.
-  implementation 'com.github.TeamNewPipe:NewPipeExtractor:v0.26.5'
+  // v0.27.2: arreglos de clientes/PO tokens de YouTube (v0.26.5 fallaba de forma intermitente).
+  implementation 'com.github.TeamNewPipe:NewPipeExtractor:v0.27.2'
   // Reproductor y sesión multimedia (segundo plano + controles de notificación).
   implementation 'androidx.media3:media3-exoplayer:1.4.1'
   implementation 'androidx.media3:media3-session:1.4.1'

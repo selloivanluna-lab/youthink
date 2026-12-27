@@ -36,7 +36,7 @@ class QpAudioModule : Module() {
             "resolving" to false,
             "buffering" to false,
             "isPlaying" to false,
-            "error" to "Servicio de audio no disponible. Cerrá y abrí la app."
+            "error" to "servicio de audio no disponible"
           )
         )
         throw Exception("servicio de audio no disponible")
