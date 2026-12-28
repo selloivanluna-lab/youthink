@@ -21,7 +21,14 @@ object QpResolver {
   @Volatile
   private var cachedVisitorAt: Long = 0L
 
+  @Volatile
+  private var cachedWatchVisitorData: String? = null
+
+  @Volatile
+  private var cachedWatchVisitorAt: Long = 0L
+
   private const val VISITOR_TTL_MS = 4 * 60 * 60 * 1000L
+  private const val WATCH_VISITOR_TTL_MS = 2 * 60 * 60 * 1000L
 
   class Result(
     val url: String,
@@ -30,6 +37,8 @@ object QpResolver {
     val mime: String,
     val userAgent: String = QpDownloader.USER_AGENT,
     val needsWebHeaders: Boolean = false,
+    val requiresChunkedRange: Boolean = false,
+    val clientName: String = "",
   )
 
   class VideoResult(
@@ -51,6 +60,10 @@ object QpResolver {
     val osVersion: String,
     val userAgent: String,
     val androidSdkVersion: Int? = null,
+    val clientPlatform: String? = null,
+    val includeUserAgentInContext: Boolean = true,
+    val requiresChunkedRange: Boolean = false,
+    val useWatchVisitor: Boolean = false,
   )
 
   private val CLIENT_IOS_PRODUCER = InnertubeClient(
@@ -64,6 +77,39 @@ object QpResolver {
     userAgent = "com.google.ios.youtubeproducer/0.147.945 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
   )
 
+  // Estilo Metrolist / ReVanced: VISIONOS 0.1 con visitorData de youtube.com/watch
+  // (rápido para canciones normales y explícitas sin necesitar PO Token).
+  private val CLIENT_VISIONOS = InnertubeClient(
+    clientName = "VISIONOS",
+    clientId = "101",
+    clientVersion = "0.1",
+    deviceMake = "Apple",
+    deviceModel = "RealityDevice14,1",
+    osName = "VISION_OS",
+    osVersion = "1.3",
+    userAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15",
+    clientPlatform = "DESKTOP",
+    includeUserAgentInContext = false,
+    requiresChunkedRange = false,
+    useWatchVisitor = true,
+  )
+
+  // Estilo ReVanced: ANDROID sin androidSdkVersion + rangos acotados de 512 KiB.
+  private val CLIENT_ANDROID_NO_SDK = InnertubeClient(
+    clientName = "ANDROID",
+    clientId = "3",
+    clientVersion = "20.05.46",
+    deviceMake = "Google",
+    deviceModel = "Pixel 8",
+    osName = "Android",
+    osVersion = "14",
+    userAgent = "com.google.android.youtube/20.05.46 (Linux; U; Android 14) gzip",
+    androidSdkVersion = null,
+    includeUserAgentInContext = false,
+    requiresChunkedRange = true,
+    useWatchVisitor = true,
+  )
+
   private val CLIENT_IOS = InnertubeClient(
     clientName = "IOS",
     clientId = "5",
@@ -73,6 +119,7 @@ object QpResolver {
     osName = "iPhone",
     osVersion = "18.3.2.22D82",
     userAgent = "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
+    requiresChunkedRange = true,
   )
 
   private val CLIENT_ANDROID = InnertubeClient(
@@ -85,18 +132,35 @@ object QpResolver {
     osVersion = "14",
     userAgent = "com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip",
     androidSdkVersion = 34,
+    requiresChunkedRange = true,
   )
 
+  // Versiones de ReVanced Extended (Quest 1.47.48 y Quest 3 1.54.20) en lugar
+  // de 1.65.10 que YouTube restringió en rangos medios sin PO Token.
   private val CLIENT_ANDROID_VR = InnertubeClient(
     clientName = "ANDROID_VR",
     clientId = "28",
-    clientVersion = "1.65.10",
+    clientVersion = "1.47.48",
+    deviceMake = "Oculus",
+    deviceModel = "Quest",
+    osName = "Android",
+    osVersion = "10",
+    userAgent = "com.google.android.apps.youtube.vr.oculus/1.47.48 (Linux; U; Android 10; Quest Build/QQ3A.200805.001) gzip",
+    androidSdkVersion = 29,
+    requiresChunkedRange = true,
+  )
+
+  private val CLIENT_ANDROID_VR_QUEST3 = InnertubeClient(
+    clientName = "ANDROID_VR",
+    clientId = "28",
+    clientVersion = "1.54.20",
     deviceMake = "Oculus",
     deviceModel = "Quest 3",
     osName = "Android",
-    osVersion = "12L",
-    userAgent = "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
-    androidSdkVersion = 32,
+    osVersion = "14",
+    userAgent = "com.google.android.apps.youtube.vr.oculus/1.54.20 (Linux; U; Android 14; Quest 3 Build/UP1A.231005.007.A1) gzip",
+    androidSdkVersion = 34,
+    requiresChunkedRange = true,
   )
 
   // YouTube responde distinto según región/idioma y a veces una extracción
@@ -117,10 +181,50 @@ object QpResolver {
   fun invalidateSession() {
     cachedVisitorData = null
     cachedVisitorAt = 0L
+    cachedWatchVisitorData = null
+    cachedWatchVisitorAt = 0L
   }
 
   private fun esUrlValida(url: String?): Boolean =
     !url.isNullOrBlank() && (url.startsWith("http://") || url.startsWith("https://"))
+
+  private fun extractRegexGroup(text: String, pattern: Regex): String? =
+    pattern.find(text)?.groupValues?.getOrNull(1)?.takeIf { it.isNotBlank() }
+
+  // visitorData extraído de youtube.com/watch (requerido por VISIONOS 0.1 y útil en ANDROID_NO_SDK).
+  private fun getWatchVisitorData(forceRefresh: Boolean = false): String? {
+    val now = System.currentTimeMillis()
+    val prev = cachedWatchVisitorData
+    if (!forceRefresh && !prev.isNullOrBlank() && (now - cachedWatchVisitorAt) < WATCH_VISITOR_TTL_MS) {
+      return prev
+    }
+    var conn: HttpURLConnection? = null
+    try {
+      conn = URL("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
+        .openConnection() as HttpURLConnection
+      conn.requestMethod = "GET"
+      conn.connectTimeout = 5000
+      conn.readTimeout = 8000
+      conn.setRequestProperty("User-Agent", CLIENT_VISIONOS.userAgent)
+      conn.setRequestProperty("Accept-Language", "es-AR,es;q=0.9,en;q=0.8")
+      val code = conn.responseCode
+      if (code in 200..299) {
+        val html = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+        val vd =
+          extractRegexGroup(html, Regex("\"VISITOR_DATA\":\"([^\"]+)\""))
+            ?: extractRegexGroup(html, Regex("visitorData\\\\x22:\\\\x22([^\\\\\"]+)"))
+        if (!vd.isNullOrBlank()) {
+          cachedWatchVisitorData = vd
+          cachedWatchVisitorAt = now
+          return vd
+        }
+      }
+    } catch (_: Exception) {
+    } finally {
+      try { conn?.disconnect() } catch (_: Throwable) {}
+    }
+    return prev ?: getVisitorData()
+  }
 
   private fun getVisitorData(): String? {
     val now = System.currentTimeMillis()
@@ -184,11 +288,12 @@ object QpResolver {
       val clientObj = JSONObject().apply {
         put("clientName", client.clientName)
         put("clientVersion", client.clientVersion)
-        put("deviceMake", client.deviceMake)
-        put("deviceModel", client.deviceModel)
+        if (client.deviceMake.isNotBlank()) put("deviceMake", client.deviceMake)
+        if (client.deviceModel.isNotBlank()) put("deviceModel", client.deviceModel)
         put("osName", client.osName)
         put("osVersion", client.osVersion)
-        put("userAgent", client.userAgent)
+        if (client.includeUserAgentInContext) put("userAgent", client.userAgent)
+        if (!client.clientPlatform.isNullOrBlank()) put("clientPlatform", client.clientPlatform)
         put("hl", "es")
         put("gl", "AR")
         if (!visitorData.isNullOrBlank()) put("visitorData", visitorData)
@@ -266,6 +371,8 @@ object QpResolver {
         mime = bestM4aMime,
         userAgent = client.userAgent,
         needsWebHeaders = false,
+        requiresChunkedRange = client.requiresChunkedRange,
+        clientName = client.clientName,
       )
     }
     if (!bestAnyUrl.isNullOrBlank()) {
@@ -276,6 +383,8 @@ object QpResolver {
         mime = bestAnyMime,
         userAgent = client.userAgent,
         needsWebHeaders = false,
+        requiresChunkedRange = client.requiresChunkedRange,
+        clientName = client.clientName,
       )
     }
 
@@ -303,6 +412,8 @@ object QpResolver {
           mime = bestMuxMime,
           userAgent = client.userAgent,
           needsWebHeaders = false,
+          requiresChunkedRange = client.requiresChunkedRange,
+          clientName = client.clientName,
         )
       }
     }
@@ -351,29 +462,92 @@ object QpResolver {
     }
   }
 
+  private fun playabilitySummary(json: JSONObject, clientName: String): String? {
+    val ps = json.optJSONObject("playabilityStatus") ?: return null
+    val status = ps.optString("status", "")
+    if (status == "OK" || status == "LIVE_STREAM_OFFLINE") return null
+    val reason = ps.optString("reason", "").trim()
+    return when {
+      status.isNotBlank() && reason.isNotBlank() -> "$clientName $status: $reason"
+      reason.isNotBlank() -> "$clientName: $reason"
+      status.isNotBlank() -> "$clientName: $status"
+      else -> null
+    }
+  }
+
+  private fun tryInnertubeAudio(
+    videoId: String,
+    client: InnertubeClient,
+    visitorData: String?,
+    allowMuxedFallback: Boolean,
+  ): Pair<Result?, String?> {
+    val json = fetchInnertubePlayer(videoId, client, visitorData)
+    val res = parseAudioFromPlayerJson(json, videoId, client, allowMuxedFallback)
+    if (res != null) return Pair(res, null)
+    return Pair(null, playabilitySummary(json, client.clientName))
+  }
+
   // @Synchronized: NewPipe guarda la localización de forma global, así que dos
   // extracciones simultáneas (playback + descarga/cast) se pisaban entre sí.
   @Synchronized
   fun resolveAudio(videoId: String): Result {
     val t0 = System.currentTimeMillis()
     var ultimoError: Exception? = null
+    var motivoPlayability: String? = null
     val vd = getVisitorData()
 
-    // 1) Vía principal rápida e inmune a cambios web/PO-token: InnerTube IOS_PRODUCER.
+    // 1) Vía principal rápida sin PO Token: InnerTube IOS_PRODUCER.
     try {
-      val json = fetchInnertubePlayer(videoId, CLIENT_IOS_PRODUCER, vd)
-      val res = parseAudioFromPlayerJson(json, videoId, CLIENT_IOS_PRODUCER, allowMuxedFallback = false)
+      val (res, msg) = tryInnertubeAudio(videoId, CLIENT_IOS_PRODUCER, vd, allowMuxedFallback = false)
       if (res != null) return res
-      val reason = json.optJSONObject("playabilityStatus")?.optString("reason", "") ?: ""
-      if (reason.isNotBlank()) ultimoError = IllegalStateException("IOS_PRODUCER: $reason")
+      if (!msg.isNullOrBlank()) motivoPlayability = msg
     } catch (e: Exception) {
       ultimoError = e
     }
 
-    // 2) Fallback NewPipeExtractor (útil si el video tiene restricción específica de cliente iOS).
+    // 2) Estilo Metrolist / ReVanced: VISIONOS 0.1 con visitorData de watch page
+    //    (si el visitante actual da HTTP 400 o unplayable, rotamos 1 vez como Metrolist).
+    var wv = getWatchVisitorData(forceRefresh = false)
+    for (intento in 0..1) {
+      try {
+        val (res, msg) = tryInnertubeAudio(videoId, CLIENT_VISIONOS, wv, allowMuxedFallback = false)
+        if (res != null) return res
+        if (!msg.isNullOrBlank() && motivoPlayability.isNullOrBlank()) motivoPlayability = msg
+        // Si no devolvió HTTP 400 no hace falta rotar visitante para el mismo tema.
+        break
+      } catch (e: Exception) {
+        ultimoError = e
+        if (intento == 0 && (e.message?.contains("HTTP 400") == true)) {
+          wv = getWatchVisitorData(forceRefresh = true)
+          continue
+        }
+        break
+      }
+    }
+
+    // 3) Clientes con lectura por chunks de 512 KiB (evitan HTTP 403 en rangos medios):
+    //    ANDROID_NO_SDK -> ANDROID_VR 1.47.48 (Quest) -> ANDROID_VR 1.54.20 (Quest 3).
+    val chunkedClients = listOf(
+      Pair(CLIENT_ANDROID_NO_SDK, false),
+      Pair(CLIENT_ANDROID_VR, true),
+      Pair(CLIENT_ANDROID_VR_QUEST3, true),
+    )
+    for ((client, muxedOk) in chunkedClients) {
+      if (System.currentTimeMillis() - t0 > 13000) break
+      try {
+        val usedVd = if (client.useWatchVisitor) wv else vd
+        val (res, msg) = tryInnertubeAudio(videoId, client, usedVd, allowMuxedFallback = muxedOk)
+        if (res != null) return res
+        if (!msg.isNullOrBlank() && motivoPlayability.isNullOrBlank()) motivoPlayability = msg
+      } catch (e: Exception) {
+        ultimoError = e
+      }
+    }
+
+    // 4) Fallback NewPipeExtractor (presupuesto acotado para no agotar timeout de UI).
     ensureInit()
     for ((loc, country) in variantes) {
-      if (System.currentTimeMillis() - t0 > 14000) break
+      if (System.currentTimeMillis() - t0 > 18000) break
       try {
         NewPipe.init(QpDownloader(), loc, country)
         val extractor = ServiceList.YouTube.getStreamExtractor("https://www.youtube.com/watch?v=$videoId")
@@ -396,23 +570,30 @@ object QpResolver {
           mime = best.format?.mimeType ?: "audio/mp4",
           userAgent = QpDownloader.USER_AGENT,
           needsWebHeaders = true,
+          requiresChunkedRange = false,
+          clientName = "NewPipe",
         )
       } catch (e: Exception) {
-        ultimoError = e
+        // Conservamos el motivo concreto de YouTube si NewPipe solo falla al parsear.
+        if (motivoPlayability.isNullOrBlank()) ultimoError = e
       }
     }
 
-    // 3) Último recurso InnerTube: ANDROID / IOS (incluyendo itag 18 muxed si no hay audio directo).
-    for (client in listOf(CLIENT_ANDROID_VR, CLIENT_ANDROID, CLIENT_IOS)) {
+    // 5) Último recurso InnerTube: ANDROID / IOS estándar con chunks de 512 KiB.
+    for (client in listOf(CLIENT_ANDROID, CLIENT_IOS)) {
+      if (System.currentTimeMillis() - t0 > 22000) break
       try {
-        val json = fetchInnertubePlayer(videoId, client, vd)
-        val res = parseAudioFromPlayerJson(json, videoId, client, allowMuxedFallback = true)
+        val (res, msg) = tryInnertubeAudio(videoId, client, vd, allowMuxedFallback = true)
         if (res != null) return res
+        if (!msg.isNullOrBlank() && motivoPlayability.isNullOrBlank()) motivoPlayability = msg
       } catch (e: Exception) {
-        ultimoError = e
+        if (motivoPlayability.isNullOrBlank()) ultimoError = e
       }
     }
 
+    if (!motivoPlayability.isNullOrBlank()) {
+      throw IllegalStateException(motivoPlayability)
+    }
     throw ultimoError ?: IllegalStateException("sin streams de audio para $videoId")
   }
 
@@ -420,11 +601,13 @@ object QpResolver {
   fun resolveVideo(videoId: String): VideoResult {
     var ultimoError: Exception? = null
     val vd = getVisitorData()
+    val wv = getWatchVisitorData()
 
     // 1) InnerTube directo para streams muxed (video + audio en un solo MP4).
-    for (client in listOf(CLIENT_ANDROID, CLIENT_IOS, CLIENT_ANDROID_VR)) {
+    for (client in listOf(CLIENT_ANDROID_NO_SDK, CLIENT_ANDROID, CLIENT_IOS, CLIENT_ANDROID_VR)) {
       try {
-        val json = fetchInnertubePlayer(videoId, client, vd)
+        val usedVd = if (client.useWatchVisitor) wv else vd
+        val json = fetchInnertubePlayer(videoId, client, usedVd)
         val res = parseVideoFromPlayerJson(json, client)
         if (res != null) return res
       } catch (e: Exception) {

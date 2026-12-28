@@ -11,12 +11,16 @@ import android.os.Handler
 import android.os.Looper
 import android.view.KeyEvent
 import androidx.core.app.NotificationCompat
+import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.datasource.DataSource
+import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.datasource.HttpDataSource
+import androidx.media3.datasource.TransferListener
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.session.MediaSession
@@ -112,7 +116,12 @@ class QpPlayerService : MediaSessionService() {
           )
         )
       }
-      f.createDataSource()
+      val upstream = f.createDataSource()
+      if (currentRequiresChunkedRange) {
+        ChunkedRangeDataSource(upstream)
+      } else {
+        upstream
+      }
     }
 
     val exo = ExoPlayer.Builder(this)
@@ -304,49 +313,197 @@ class QpPlayerService : MediaSessionService() {
   @Volatile
   private var currentNeedsWebHeaders: Boolean = false
 
+  @Volatile
+  private var currentRequiresChunkedRange: Boolean = false
+
+  /**
+   * DataSource por bloques acotados (512 KiB) estilo Metrolist: evita que
+   * clientes como ANDROID / ANDROID_VR / IOS devuelvan HTTP 403 al pedir el
+   * stream completo con Range: bytes=0-.
+   */
+  private class ChunkedRangeDataSource(
+    private val upstream: HttpDataSource,
+    private val chunkSize: Long = 512L * 1024L,
+  ) : DataSource {
+    private var baseSpec: DataSpec? = null
+    private var resolvedUri: android.net.Uri? = null
+    private var currentPos: Long = 0L
+    private var totalRemaining: Long = C.LENGTH_UNSET.toLong()
+    private var chunkRequested: Long = 0L
+    private var lastOpenedBytes: Long = C.LENGTH_UNSET.toLong()
+    private var chunkReadSoFar: Long = 0L
+    private var upstreamOpened: Boolean = false
+
+    override fun addTransferListener(transferListener: TransferListener) {
+      upstream.addTransferListener(transferListener)
+    }
+
+    private fun parseTotalLength(headers: Map<String, List<String>>, uri: android.net.Uri): Long? {
+      for ((k, vals) in headers) {
+        if (k.equals("Content-Range", ignoreCase = true)) {
+          val cr = vals.firstOrNull() ?: continue
+          val slash = cr.lastIndexOf('/')
+          if (slash > 0) {
+            val parsed = cr.substring(slash + 1).trim().toLongOrNull()
+            if (parsed != null && parsed > 0L) return parsed
+          }
+        }
+      }
+      return uri.getQueryParameter("clen")?.toLongOrNull()?.takeIf { it > 0L }
+    }
+
+    private fun openChunk(spec: DataSpec, pos: Long, maxRemaining: Long): Long {
+      val len = if (maxRemaining > 0L) minOf(chunkSize, maxRemaining) else chunkSize
+      val nextSpec = spec.buildUpon()
+        .setUri(resolvedUri ?: spec.uri)
+        .setPosition(pos)
+        .setLength(len)
+        .build()
+      val opened = upstream.open(nextSpec)
+      upstreamOpened = true
+      resolvedUri = upstream.uri ?: resolvedUri ?: spec.uri
+      chunkRequested = len
+      lastOpenedBytes = opened
+      chunkReadSoFar = 0L
+      return opened
+    }
+
+    override fun open(dataSpec: DataSpec): Long {
+      close()
+      baseSpec = dataSpec
+      resolvedUri = dataSpec.uri
+      currentPos = dataSpec.position
+      val reqLen = dataSpec.length
+      val opened = openChunk(dataSpec, currentPos, reqLen)
+      val totalSize = parseTotalLength(upstream.responseHeaders, resolvedUri ?: dataSpec.uri)
+      totalRemaining = when {
+        reqLen != C.LENGTH_UNSET.toLong() -> reqLen
+        totalSize != null && totalSize > currentPos -> totalSize - currentPos
+        totalSize != null -> 0L
+        else -> C.LENGTH_UNSET.toLong()
+      }
+      return totalRemaining
+    }
+
+    override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+      if (length == 0) return 0
+      if (totalRemaining == 0L) return C.RESULT_END_OF_INPUT
+      val spec = baseSpec ?: return C.RESULT_END_OF_INPUT
+
+      while (true) {
+        val allowedTotal = if (totalRemaining > 0L) totalRemaining else length.toLong()
+        val toRead = minOf(length.toLong(), allowedTotal).toInt()
+        if (toRead <= 0) return C.RESULT_END_OF_INPUT
+
+        val n = upstream.read(buffer, offset, toRead)
+        if (n > 0) {
+          currentPos += n
+          chunkReadSoFar += n
+          if (totalRemaining > 0L) totalRemaining -= n
+          return n
+        }
+        if (n != C.RESULT_END_OF_INPUT) return n
+
+        val hitRealEof =
+          totalRemaining == 0L ||
+            (lastOpenedBytes >= 0L && lastOpenedBytes < chunkRequested) ||
+            chunkReadSoFar < chunkRequested
+        if (hitRealEof) return C.RESULT_END_OF_INPUT
+
+        try {
+          if (upstreamOpened) upstream.close()
+        } catch (_: Throwable) {}
+        upstreamOpened = false
+
+        try {
+          openChunk(spec, currentPos, totalRemaining)
+        } catch (e: HttpDataSource.InvalidResponseCodeException) {
+          if (e.responseCode == 416) {
+            totalRemaining = 0L
+            return C.RESULT_END_OF_INPUT
+          }
+          throw e
+        }
+      }
+    }
+
+    override fun getUri(): android.net.Uri? = resolvedUri ?: upstream.uri
+
+    override fun getResponseHeaders(): Map<String, List<String>> = upstream.responseHeaders
+
+    override fun close() {
+      if (upstreamOpened) {
+        try { upstream.close() } finally { upstreamOpened = false }
+      }
+      baseSpec = null
+    }
+  }
+
+  private fun compactarDetalle(rawMsg: String?, maxLen: Int = 52): String {
+    val clean = (rawMsg ?: "")
+      .replace('\n', ' ')
+      .replace('\r', ' ')
+      .replace(Regex("\\s+"), " ")
+      .replace(Regex("https?://\\S+"), "")
+      .trim()
+    if (clean.isBlank()) return ""
+    return if (clean.length > maxLen) clean.take(maxLen - 1) + "…" else clean
+  }
+
   // Convierte un error técnico de Media3 en un motivo corto y entendible.
   private fun mensajeErrorReproduccion(error: PlaybackException): String {
     val code = error.errorCode
+    val httpCode = (error.cause as? HttpDataSource.InvalidResponseCodeException)?.responseCode
     val raw = ((error.cause?.message ?: "") + " " + (error.message ?: "")).lowercase()
     return when {
-      code == PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS ||
+      httpCode == 403 || httpCode == 410 ||
+        code == PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS ||
         raw.contains("403") || raw.contains("410") || raw.contains("forbidden") ->
-        "enlace de audio caducado"
+        if (httpCode != null) "stream rechazado (HTTP $httpCode)" else "enlace de audio caducado"
       code == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT ||
         code == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED ||
         raw.contains("timeout") || raw.contains("timed out") || raw.contains("failed to connect") ->
         "conexión inestable con YouTube"
-      code == PlaybackException.ERROR_CODE_IO_FILE_NOT_FOUND || raw.contains("404") ->
+      httpCode == 404 || code == PlaybackException.ERROR_CODE_IO_FILE_NOT_FOUND || raw.contains("404") ->
         "audio no disponible"
       code == PlaybackException.ERROR_CODE_DECODER_INIT_FAILED ||
         code == PlaybackException.ERROR_CODE_DECODING_FAILED ->
         "formato de audio no compatible"
       raw.contains("cleartext") && raw.contains("not permitted") ->
         "conexión no permitida"
-      else -> "error del reproductor"
+      else -> {
+        val det = compactarDetalle(error.cause?.message ?: error.message, 42)
+        if (det.isNotBlank()) "error del reproductor ($det)" else "error del reproductor"
+      }
     }
   }
 
-  // Motivo corto para fallos de extracción (NewPipe / red).
+  // Motivo corto y diagnóstico real para fallos de extracción (InnerTube / NewPipe / red).
   private fun mensajeErrorExtraccion(e: Exception): String {
     val raw = (e.message ?: "").lowercase()
     return when {
-      raw.contains("captcha") || raw.contains("rechaz") || raw.contains("sign in") ->
-        "verificación de YouTube"
+      raw.contains("captcha") || raw.contains("rechaz") || raw.contains("sign in") ||
+        raw.contains("inicia sesión") || raw.contains("bot") ->
+        "verificación antibot de YouTube"
       raw.contains("403") || raw.contains("forbidden") ->
-        "YouTube bloqueó la extracción"
+        "YouTube bloqueó el stream (403)"
       raw.contains("404") || raw.contains("not found") || raw.contains("unavailable") ||
-        raw.contains("sin streams") ->
-        "tema no disponible"
-      raw.contains("age") || raw.contains("restricted") ->
+        raw.contains("no está disponible") || raw.contains("no disponible") ||
+        raw.contains("sin streams") || raw.contains("private") || raw.contains("privado") ->
+        "tema no disponible en YouTube"
+      raw.contains("age") || raw.contains("edad") || raw.contains("restricted") || raw.contains("restring") ->
         "tema con restricción de edad"
-      raw.contains("country") || raw.contains("region") || raw.contains("blocked") ||
+      raw.contains("country") || raw.contains("region") || raw.contains("región") ||
+        raw.contains("país") || raw.contains("blocked") || raw.contains("bloquead") ||
         raw.contains("not available in your") ->
         "no disponible en tu región"
       raw.contains("timeout") || raw.contains("timed out") || raw.contains("connect") ||
         raw.contains("network") || raw.contains("unable to resolve") || raw.contains("host") ->
         "sin conexión con YouTube"
-      else -> "error al extraer el audio"
+      else -> {
+        val det = compactarDetalle(e.message, 48)
+        if (det.isNotBlank()) "error al extraer ($det)" else "error al extraer el audio"
+      }
     }
   }
 
@@ -368,6 +525,9 @@ class QpPlayerService : MediaSessionService() {
 
     // Si ya es una URL directa (ej: Cloudflare R2, HTTP stream, archivo local offline), reproducir sin pasar por NewPipe
     if (videoId.startsWith("http://") || videoId.startsWith("https://") || videoId.startsWith("file://") || videoId.startsWith("/")) {
+      currentStreamUserAgent = QpDownloader.USER_AGENT
+      currentNeedsWebHeaders = false
+      currentRequiresChunkedRange = false
       main.post {
         if (reqId != currentRequestId.get()) return@post
         val p = player ?: return@post
@@ -426,6 +586,7 @@ class QpPlayerService : MediaSessionService() {
         if (timedOut.get() || reqId != currentRequestId.get()) return@execute
         currentStreamUserAgent = r.userAgent
         currentNeedsWebHeaders = r.needsWebHeaders
+        currentRequiresChunkedRange = r.requiresChunkedRange
         main.post {
           main.removeCallbacks(timeout)
           if (reqId != currentRequestId.get()) return@post

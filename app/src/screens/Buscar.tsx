@@ -833,6 +833,44 @@ export default function Buscar() {
   const manejarFalloRef = useRef<(motivo: string, trackId?: string) => void>(() => {});
   // Cortes de stream en canciones largas: cuántas veces reanudamos sin saltear.
   const streamResumeRef = useRef<{ id: string; count: number }>({ id: '', count: 0 });
+  // Cache de reemplazo automático cuando YouTube marca un Topic/video como UNPLAYABLE.
+  const altTrackMapRef = useRef<Map<string, YtResult>>(new Map());
+  const altRescueTriedRef = useRef<Set<string>>(new Set());
+
+  async function buscarAlternativaReproducible(item: YtResult): Promise<YtResult | null> {
+    try {
+      const cleanTitle = (item.title || '')
+        .replace(/[\(\[]\s*(official\s*(music\s*)?video|audio|lyric(s)?|remaster(ed)?(\s*\d{4})?|hd|4k)\s*[\)\]]/gi, '')
+        .replace(/\s+/g, ' ')
+        .trim();
+      const cleanArtist = (item.channel || '')
+        .replace(/\s*-\s*Topic$/i, '')
+        .replace(/\s*VEVO$/i, '')
+        .trim();
+      const q = [cleanTitle, cleanArtist].filter(Boolean).join(' ').trim();
+      if (!q) return null;
+      const resp = await api.search(q, 8, 'videos');
+      const candidates = (resp?.results || []).filter(
+        (r) =>
+          r?.id &&
+          r.id !== item.id &&
+          !r.live &&
+          !r.isAlbumVideo &&
+          r.kind !== 'playlist' &&
+          r.kind !== 'album'
+      );
+      if (!candidates.length) return null;
+      if (item.duration > 20) {
+        const closeMatch = candidates.find(
+          (r) => r.duration > 20 && Math.abs(r.duration - item.duration) <= 45
+        );
+        if (closeMatch) return closeMatch;
+      }
+      return candidates[0];
+    } catch (_) {
+      return null;
+    }
+  }
 
   function manejarFalloPista(motivo: string, trackId?: string) {
     const id = String(trackId || currentTrackIdRef.current || '').trim();
@@ -841,6 +879,53 @@ export default function Buscar() {
     if (f.pendiente && f.id === id) return; // ya hay un reintento programado para esta pista
     const intentosPrevios = f.id === id ? f.intentos : 0;
     const maxIntentos = 1;
+    const cur = actualRef.current;
+    const lowerMotivo = (motivo || '').toLowerCase();
+    const esTemaMuerto =
+      lowerMotivo.includes('no disponible') ||
+      lowerMotivo.includes('unavailable') ||
+      lowerMotivo.includes('404') ||
+      lowerMotivo.includes('terminó antes de sonar');
+
+    // Si YouTube devolvió UNPLAYABLE (p. ej. un "- Topic" muerto), intentamos
+    // encontrar el equivalente oficial reproducible antes de rendirnos.
+    if (
+      intentosPrevios === 0 &&
+      esTemaMuerto &&
+      cur &&
+      cur.id === id &&
+      cur.source !== 'crew' &&
+      cur.source !== 'download' &&
+      !altRescueTriedRef.current.has(id)
+    ) {
+      altRescueTriedRef.current.add(id);
+      falloRef.current = { id, intentos: 1, pendiente: true };
+      setError(`Tema no disponible (${motivo}). Buscando alternativa…`);
+      (async () => {
+        const alt = await buscarAlternativaReproducible(cur);
+        if (currentTrackIdRef.current !== id || falloRef.current.id !== id) return;
+        if (alt && alt.id) {
+          const rescued: YtResult = {
+            ...cur,
+            id: alt.id,
+            url: alt.url || cur.url,
+            thumb: alt.thumb || cur.thumb,
+            duration: alt.duration || cur.duration,
+          };
+          altTrackMapRef.current.set(id, rescued);
+          setCola((prev) => prev.map((x) => (x.id === id ? rescued : x)));
+          colaRef.current = colaRef.current.map((x) => (x.id === id ? rescued : x));
+          falloRef.current = { id: rescued.id, intentos: 1, pendiente: false };
+          setError(null);
+          aplicar(rescued, audioRef.current, idxRef.current, true);
+          return;
+        }
+        falloRef.current = { id, intentos: 1, pendiente: false };
+        manejarFalloPista(motivo, id);
+      })();
+      return;
+    }
+
     if (intentosPrevios >= maxIntentos) {
       // Reintentos agotados: pasar al siguiente (sin que "repetir 1" ni el
       // guard anti-duplicados de fin de pista lo impidan).
@@ -1023,7 +1108,7 @@ export default function Buscar() {
           streamResumeRef.current = { id: '', count: 0 };
         }
         if (st.error) {
-          manejarFalloRef.current(String(st.error).slice(0, 80));
+          manejarFalloRef.current(String(st.error).slice(0, 110));
         }
         // Fin natural de la pista: NO adelantamos por "crossover" (cortaba el
         // último segundo). ExoPlayer avisa `ended` cuando termina de verdad.
@@ -2626,10 +2711,11 @@ async function buscar(tipo?: 'all' | 'videos' | 'songs' | 'playlists', mas = fal
     autoExtenderRef.current = autoExtender;
     radioAlTerminarRef.current = radioAlTerminar;
     setReproduciendo(true);
-    let arr = lista; let start = idx;
+    let arr = lista.map((it) => altTrackMapRef.current.get(it.id) || it);
+    let start = idx;
     if (shuffleRef.current) {
-      const first = lista[idx];
-      const rest = lista.filter((_, k) => k !== idx);
+      const first = arr[idx];
+      const rest = arr.filter((_, k) => k !== idx);
       for (let i = rest.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [rest[i], rest[j]] = [rest[j], rest[i]]; }
       arr = [first, ...rest]; start = 0;
     }
