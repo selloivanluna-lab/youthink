@@ -69,7 +69,7 @@ class QpAudioModule : Module() {
         "title" to r.title,
         "bitrate" to r.bitrate,
         "mime" to r.mime,
-        "userAgent" to QpDownloader.USER_AGENT
+        "userAgent" to r.userAgent
       )
     }
 
@@ -81,7 +81,7 @@ class QpAudioModule : Module() {
         "title" to r.title,
         "resolution" to r.resolution,
         "mime" to r.mime,
-        "userAgent" to QpDownloader.USER_AGENT
+        "userAgent" to r.userAgent
       )
     }
 

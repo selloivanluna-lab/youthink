@@ -27,7 +27,13 @@ import java.util.concurrent.ConcurrentHashMap
 object QpCastServer {
   private const val CACHE_MS = 30 * 60 * 1000L
 
-  private class StreamRef(val url: String, val mime: String, val exp: Long)
+  private class StreamRef(
+    val url: String,
+    val mime: String,
+    val userAgent: String,
+    val needsWebHeaders: Boolean,
+    val exp: Long,
+  )
 
   private val cache = ConcurrentHashMap<String, StreamRef>()
 
@@ -240,10 +246,10 @@ object QpCastServer {
     cache[key]?.let { if (it.exp > ahora) return it }
     val nuevo = if (kind == "audio") {
       val a = QpResolver.resolveAudio(id)
-      StreamRef(a.url, a.mime.substringBefore(';'), ahora + CACHE_MS)
+      StreamRef(a.url, a.mime.substringBefore(';'), a.userAgent, a.needsWebHeaders, ahora + CACHE_MS)
     } else {
       val v = QpResolver.resolveVideo(id)
-      StreamRef(v.url, v.mime.substringBefore(';'), ahora + CACHE_MS)
+      StreamRef(v.url, v.mime.substringBefore(';'), v.userAgent, v.needsWebHeaders, ahora + CACHE_MS)
     }
     cache[key] = nuevo
     return nuevo
@@ -261,10 +267,12 @@ object QpCastServer {
       conn.instanceFollowRedirects = true
       conn.connectTimeout = 15000
       conn.readTimeout = 30000
-      // Headers que YouTube exige para servir el stream.
-      conn.setRequestProperty("User-Agent", QpDownloader.USER_AGENT)
-      conn.setRequestProperty("Referer", "https://www.youtube.com/")
-      conn.setRequestProperty("Origin", "https://www.youtube.com")
+      // Headers acordes al cliente que resolvió el stream.
+      conn.setRequestProperty("User-Agent", st.userAgent)
+      if (st.needsWebHeaders) {
+        conn.setRequestProperty("Referer", "https://www.youtube.com/")
+        conn.setRequestProperty("Origin", "https://www.youtube.com")
+      }
       conn.setRequestProperty("Accept-Encoding", "identity")
       if (!range.isNullOrBlank()) conn.setRequestProperty("Range", range)
 

@@ -15,6 +15,7 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
@@ -97,22 +98,25 @@ class QpPlayerService : MediaSessionService() {
       }
     } catch (_: Throwable) {}
 
-    val http = DefaultHttpDataSource.Factory()
-      .setUserAgent(QpDownloader.USER_AGENT)
-      .setAllowCrossProtocolRedirects(true)
-      .setConnectTimeoutMs(8000)
-      .setReadTimeoutMs(15000)
-      // YouTube valida estos headers en algunos streams; sin ellos el enlace
-      // de audio puede devolver 403 aunque se haya resuelto bien.
-      .setDefaultRequestProperties(
-        mapOf(
-          "Referer" to "https://www.youtube.com/",
-          "Origin" to "https://www.youtube.com"
+    val httpFactory = DataSource.Factory {
+      val f = DefaultHttpDataSource.Factory()
+        .setUserAgent(currentStreamUserAgent)
+        .setAllowCrossProtocolRedirects(true)
+        .setConnectTimeoutMs(8000)
+        .setReadTimeoutMs(15000)
+      if (currentNeedsWebHeaders) {
+        f.setDefaultRequestProperties(
+          mapOf(
+            "Referer" to "https://www.youtube.com/",
+            "Origin" to "https://www.youtube.com"
+          )
         )
-      )
+      }
+      f.createDataSource()
+    }
 
     val exo = ExoPlayer.Builder(this)
-      .setMediaSourceFactory(DefaultMediaSourceFactory(http))
+      .setMediaSourceFactory(DefaultMediaSourceFactory(httpFactory))
       .setHandleAudioBecomingNoisy(true)
       .build()
 
@@ -294,6 +298,12 @@ class QpPlayerService : MediaSessionService() {
   private var playerErrorRetries = 0
   private val resetRetriesRunnable = Runnable { playerErrorRetries = 0 }
 
+  @Volatile
+  private var currentStreamUserAgent: String = QpDownloader.USER_AGENT
+
+  @Volatile
+  private var currentNeedsWebHeaders: Boolean = false
+
   // Convierte un error técnico de Media3 en un motivo corto y entendible.
   private fun mensajeErrorReproduccion(error: PlaybackException): String {
     val code = error.errorCode
@@ -411,8 +421,11 @@ class QpPlayerService : MediaSessionService() {
       try {
         // Si mientras tanto el usuario pidió otro tema, no gastamos una extracción.
         if (reqId != currentRequestId.get() || timedOut.get()) return@execute
+        if (isRetry) QpResolver.invalidateSession()
         val r = QpResolver.resolveAudio(videoId)
         if (timedOut.get() || reqId != currentRequestId.get()) return@execute
+        currentStreamUserAgent = r.userAgent
+        currentNeedsWebHeaders = r.needsWebHeaders
         main.post {
           main.removeCallbacks(timeout)
           if (reqId != currentRequestId.get()) return@post
