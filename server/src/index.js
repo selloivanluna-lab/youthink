@@ -905,9 +905,16 @@ function getOAuthCreds() {
   // Puente OAuth para YouThink: soporta token directo (hash) y canje de código por refresh_token
   if (p === '/oauth/callback') {
     const code = url.searchParams.get('code');
+    const oauthErr = url.searchParams.get('error');
     const state = url.searchParams.get('state') || 'native';
     const isWeb = state === 'web';
     const { clientId, clientSecret } = getOAuthCreds();
+
+    if (oauthErr) {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(`<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>YouThink</title></head><body style="background:#0a0a0a;color:#fff;font-family:sans-serif;display:flex;flex-direction:column;align-items:center;justify-content:center;height:100vh;margin:0;padding:24px;text-align:center;"><h2 style="color:#d4af37;">🎵 YouThink</h2><p style="color:#ff8a80;">Google canceló o rechazó la vinculación (${oauthErr}).</p><a href="youthink://oauth2redirect?error=${encodeURIComponent(oauthErr)}" style="margin-top:16px;padding:12px 22px;background:#d4af37;color:#111;border-radius:8px;text-decoration:none;font-weight:700;">Volver a YouThink</a></body></html>`);
+      return;
+    }
 
     if (code) {
       // Canje del código por access_token y refresh_token permanente
@@ -938,13 +945,14 @@ function getOAuthCreds() {
             res.writeHead(302, { 'Location': target });
             res.end();
           } else {
-            // En Android nativo: deep link youthink://
+            // En Android nativo: deep link youthink:// + fallback intent:// para Chrome moderno
             const fragment = new URLSearchParams({
               access_token: data.access_token,
               refresh_token: data.refresh_token || '',
               expires_in: String(data.expires_in || 3600),
             }).toString();
             const target = 'youthink://oauth2redirect#' + fragment;
+            const intentTarget = 'intent://oauth2redirect#' + fragment + '#Intent;scheme=youthink;package=com.quepensabas.youthink;end';
             res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
             res.end(`<!DOCTYPE html>
 <html>
@@ -953,19 +961,21 @@ function getOAuthCreds() {
   <title>Conectando YouThink...</title>
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <style>
-    body { background: #0a0a0a; color: #fff; font-family: sans-serif; display: flex; flex-direction: column; align-items: center; justify-content: center; height: 100vh; margin: 0; }
-    h2 { color: #d4af37; margin-bottom: 12px; }
-    p { color: #888; font-size: 14px; }
+    body { background: #0a0a0a; color: #fff; font-family: sans-serif; display: flex; flex-direction: column; align-items: center; justify-content: center; height: 100vh; margin: 0; padding: 24px; text-align: center; }
+    h2 { color: #d4af37; margin-bottom: 10px; }
+    p { color: #aaa; font-size: 14px; }
+    .btn { margin-top: 20px; padding: 14px 24px; background: #d4af37; color: #111; border-radius: 10px; font-weight: 800; text-decoration: none; display: inline-block; }
   </style>
 </head>
 <body>
   <h2>🎵 YouThink</h2>
-  <p>Conectando con YouTube (sesión permanente)...</p>
+  <p>¡Cuenta vinculada! Volviendo a la app...</p>
+  <a class="btn" id="openBtn" href="${intentTarget}">Abrir YouThink y terminar</a>
   <script>
-    window.location.href = '${target}';
-    setTimeout(() => {
-      document.body.innerHTML += '<p style="color:#d4af37;margin-top:20px;">Si la app no se abrió automáticamente, <a href="${target}" style="color:#fff;text-decoration:underline;">tocá acá</a>.</p>';
-    }, 1200);
+    try { window.location.replace('${target}'); } catch (e) {}
+    setTimeout(function () {
+      try { window.location.href = '${intentTarget}'; } catch (e) {}
+    }, 350);
   </script>
 </body>
 </html>`);
@@ -973,6 +983,9 @@ function getOAuthCreds() {
           return;
         } else {
           log('Error canjeando token de Google: ' + JSON.stringify(data));
+          res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+          res.end(`<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>YouThink</title></head><body style="background:#0a0a0a;color:#fff;font-family:sans-serif;display:flex;flex-direction:column;align-items:center;justify-content:center;height:100vh;margin:0;padding:24px;text-align:center;"><h2 style="color:#d4af37;">🎵 YouThink</h2><p style="color:#ff8a80;">El código de Google venció o ya fue usado (${data.error || 'token_error'}). Volvé a la app e intentá vincular de nuevo.</p><a href="youthink://oauth2redirect" style="margin-top:16px;padding:12px 22px;background:#d4af37;color:#111;border-radius:8px;text-decoration:none;font-weight:700;">Volver a YouThink</a></body></html>`);
+          return;
         }
       } catch (e) {
         log('Excepcion canjeando token de Google: ' + e.message);
@@ -1142,7 +1155,9 @@ function getOAuthCreds() {
       const videos = Array.isArray(results) ? results : [];
 
       const completarConCanciones = () => {
-        if (videos.length >= n) {
+        // innertube.search(..., 'all') ya incluye canciones oficiales de YouTube Music;
+        // solo lanzamos el subproceso Python si InnerTube vino vacío o muy corto.
+        if (videos.length >= Math.min(n, 8)) {
           respond(res, 200, { ok: true, results: videos.slice(0, n), next: next || null });
           return;
         }

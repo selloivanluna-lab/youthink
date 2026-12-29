@@ -3,8 +3,10 @@ import { StatusBar } from 'expo-status-bar';
 import { NavigationContainer, DarkTheme, useNavigationContainerRef } from '@react-navigation/native';
 import { createBottomTabNavigator } from '@react-navigation/bottom-tabs';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
-import { Platform, Linking, Text, View } from 'react-native';
+import { AppState, Platform, Linking, Text, View } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
+import { api } from './src/lib/api';
+import { supabase } from './src/lib/supabase';
 import Buscar from './src/screens/Buscar';
 import Radio from './src/screens/Radio';
 import LibraryCrew from './src/screens/LibraryCrew';
@@ -36,9 +38,60 @@ export default function App() {
   const [currentTab, setCurrentTab] = useState<string>('Play');
   const navigationRef = useNavigationContainerRef();
 
-  const handleSharedUrl = (rawUrl: string) => {
+  const handleIncomingUrl = async (rawUrl: string) => {
     if (!rawUrl) return;
     try {
+      if (rawUrl.includes('oauth2redirect')) {
+        const hIdx = rawUrl.indexOf('#');
+        const qIdx = rawUrl.indexOf('?');
+        const paramsStr = hIdx !== -1 ? rawUrl.slice(hIdx + 1) : qIdx !== -1 ? rawUrl.slice(qIdx + 1) : '';
+        const params = new URLSearchParams(paramsStr);
+        const access_token = params.get('access_token');
+        const refresh_token = params.get('refresh_token');
+        if (access_token) {
+          await AsyncStorage.setItem('qp_yt_access_token', access_token);
+          await AsyncStorage.setItem('qp_yt_has_write_scope', '1');
+          if (refresh_token) await AsyncStorage.setItem('qp_yt_refresh_token', refresh_token);
+          fetch('https://www.googleapis.com/oauth2/v3/userinfo', {
+            headers: { Authorization: `Bearer ${access_token}` },
+          })
+            .then((r) => (r.ok ? r.json() : null))
+            .then((info) => {
+              if (info && (info.email || info.name)) {
+                AsyncStorage.setItem('qp_user_profile', JSON.stringify(info)).catch(() => {});
+                if (info.email) AsyncStorage.setItem('qp_user_email', info.email).catch(() => {});
+              }
+            })
+            .catch(() => {});
+          setInitialTab('Sesión');
+          if (navigationRef.isReady()) {
+            (navigationRef as any).navigate('Sesión', { ytLinkedAt: Date.now() });
+          }
+        }
+        return;
+      }
+
+      if (rawUrl.includes('auth/callback')) {
+        const hIdx = rawUrl.indexOf('#');
+        const qIdx = rawUrl.indexOf('?');
+        const paramsStr = hIdx !== -1 ? rawUrl.slice(hIdx + 1) : qIdx !== -1 ? rawUrl.slice(qIdx + 1) : '';
+        const params = new URLSearchParams(paramsStr);
+        const access_token = params.get('access_token');
+        const refresh_token = params.get('refresh_token');
+        const provider_token = params.get('provider_token');
+        if (access_token && refresh_token) {
+          await supabase.auth.setSession({ access_token, refresh_token }).catch(() => null);
+        }
+        if (provider_token) {
+          await AsyncStorage.setItem('qp_yt_access_token', provider_token);
+        }
+        setInitialTab('Sesión');
+        if (navigationRef.isReady()) {
+          (navigationRef as any).navigate('Sesión', { ytLinkedAt: Date.now() });
+        }
+        return;
+      }
+
       const qIdx = rawUrl.indexOf('?');
       const hIdx = rawUrl.indexOf('#');
       const queryPart = qIdx !== -1 ? rawUrl.slice(qIdx + 1, hIdx !== -1 && hIdx > qIdx ? hIdx : undefined) : '';
@@ -54,6 +107,20 @@ export default function App() {
       }
     } catch (_) {}
   };
+
+  useEffect(() => {
+    // Despertar Render silenciosamente al abrir la app o volver del segundo plano
+    // para que OAuth y endpoints cloud respondan sin demoras.
+    let lastWake = Date.now();
+    api.wakeBackend(false).catch(() => {});
+    const appSub = AppState.addEventListener('change', (state) => {
+      if (state === 'active' && Date.now() - lastWake > 4 * 60 * 1000) {
+        lastWake = Date.now();
+        api.wakeBackend(false).catch(() => {});
+      }
+    });
+    return () => appSub.remove();
+  }, []);
 
   useEffect(() => {
     if (Platform.OS === 'web' && typeof window !== 'undefined') {
@@ -104,14 +171,14 @@ export default function App() {
     }
 
     Linking.getInitialURL().then((u) => {
-      if (u && (u.includes('pl=') || u.includes('list=') || u.includes('crew_pl='))) {
-        setTimeout(() => handleSharedUrl(u), 500);
+      if (u && (u.includes('oauth2redirect') || u.includes('auth/callback') || u.includes('pl=') || u.includes('list=') || u.includes('crew_pl='))) {
+        setTimeout(() => handleIncomingUrl(u), 350);
       }
     }).catch(() => {});
 
     const sub = Linking.addEventListener('url', (ev) => {
-      if (ev?.url && (ev.url.includes('pl=') || ev.url.includes('list=') || ev.url.includes('crew_pl='))) {
-        handleSharedUrl(ev.url);
+      if (ev?.url && (ev.url.includes('oauth2redirect') || ev.url.includes('auth/callback') || ev.url.includes('pl=') || ev.url.includes('list=') || ev.url.includes('crew_pl='))) {
+        handleIncomingUrl(ev.url);
       }
     });
     return () => sub.remove();

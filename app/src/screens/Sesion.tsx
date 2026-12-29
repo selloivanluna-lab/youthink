@@ -1,9 +1,10 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import {
-  ActivityIndicator, Image, Linking, Platform, Pressable, ScrollView, StyleSheet, Text, TextInput, View,
+  ActivityIndicator, AppState, Image, Linking, Platform, Pressable, ScrollView, StyleSheet, Text, TextInput, View,
 } from 'react-native';
 import { supabase } from '../lib/supabase';
+import { api } from '../lib/api';
 import { theme } from '../theme';
 import { getPlaylists, getPlaylistItemsDetailed, createPlaylist, deletePlaylist, removeFromPlaylist, Playlist, PlaylistItem } from '../lib/playlists';
 import { useNavigation, useFocusEffect } from '@react-navigation/native';
@@ -51,6 +52,7 @@ export default function Sesion() {
   const [creandoLista, setCreandoLista] = useState(false);
   const [errorMisListas, setErrorMisListas] = useState('');
   const [errorListasYT, setErrorListasYT] = useState('');
+  const [vinculandoYT, setVinculandoYT] = useState(false);
   const [ytToken, setYtToken] = useState<string | null>(null);
   const [ytTokenExpirado, setYtTokenExpirado] = useState(false);
   const [ytSoloLectura, setYtSoloLectura] = useState(false);
@@ -129,17 +131,24 @@ export default function Sesion() {
   const GOOGLE_CLIENT_ID = '74282824783-2r4cqfks9u5vgpmgap09o7jk0dvpq622.apps.googleusercontent.com';
 
   const conectarYouTubeDirecto = async () => {
+    setVinculandoYT(true);
+    setErrorListasYT('');
     try {
+      // Despertar el callback OAuth en Render ANTES de abrir Google: evita la
+      // pantalla de carga de Render ("Application loading") cuando Google vuelve.
+      await api.wakeBackend(true, 22000).catch(() => false);
       const redirectUri = 'https://youthink-1.onrender.com/oauth/callback';
-      // Permiso completo de YouTube para leer, crear y adherir canciones en listas reales
-      const scope = encodeURIComponent('https://www.googleapis.com/auth/youtube');
-      // En web: pasamos state=web para que el server redirija a yt.quepensabas.mov en vez de youthink://
+      // Permiso completo de YouTube + perfil básico para mostrar usuario conectado
+      const scope = encodeURIComponent('https://www.googleapis.com/auth/youtube openid email profile');
+      // En web: pasamos state=web para que el server redirija a youthink.quepensabas.mov en vez de youthink://
       const isWeb = Platform.OS === 'web';
       const state = isWeb ? encodeURIComponent('web') : encodeURIComponent('native');
       const authUrl = `https://accounts.google.com/o/oauth2/v2/auth?client_id=${GOOGLE_CLIENT_ID}&redirect_uri=${encodeURIComponent(redirectUri)}&response_type=code&scope=${scope}&access_type=offline&prompt=consent&state=${state}`;
       await Linking.openURL(authUrl);
     } catch (e: any) {
-      setError(mensajeAmigable(e, 'No se pudo conectar con YouTube.'));
+      setErrorListasYT(mensajeAmigable(e, 'No se pudo conectar con YouTube.'));
+    } finally {
+      setVinculandoYT(false);
     }
   };
 
@@ -404,12 +413,15 @@ export default function Sesion() {
         const refresh_token = params.get('refresh_token');
         if (access_token) {
           AsyncStorage.setItem('qp_yt_access_token', access_token).catch(() => {});
+          AsyncStorage.setItem('qp_yt_has_write_scope', '1').catch(() => {});
           if (refresh_token) {
             AsyncStorage.setItem('qp_yt_refresh_token', refresh_token).catch(() => {});
           }
           setYtToken(access_token);
           setYtTokenExpirado(false);
-          cargarListasYouTube(access_token);
+          setYtSoloLectura(false);
+          setVinculandoYT(false);
+          cargarListasYouTube(access_token, true);
         }
         return;
       }
@@ -447,11 +459,43 @@ export default function Sesion() {
     };
   }, []);
 
-  // Refrescar listas propias cada vez que la pestaña Sesión vuelve al foco
+  // Refrescar listas propias y re-sincronizar tokens capturados cada vez que la pestaña vuelve al foco o la app regresa del navegador
+  const sincronizarDesdeStorage = useCallback(() => {
+    api.wakeBackend(false).catch(() => {});
+    AsyncStorage.getItem('qp_yt_access_token').then((tok) => {
+      if (tok && tok !== ytToken) {
+        setYtToken(tok);
+        setYtTokenExpirado(false);
+        cargarListasYouTube(tok, true);
+      }
+    }).catch(() => {});
+    AsyncStorage.getItem('qp_user_profile').then((raw) => {
+      if (raw) {
+        try {
+          const info = JSON.parse(raw);
+          setUser((prev) => prev || {
+            id: info.sub || 'google_yt',
+            email: info.email,
+            full_name: info.name,
+            avatar_url: info.picture,
+          });
+        } catch (_) {}
+      }
+    }).catch(() => {});
+  }, [ytToken]);
+
+  useEffect(() => {
+    const appSub = AppState.addEventListener('change', (state) => {
+      if (state === 'active') sincronizarDesdeStorage();
+    });
+    return () => appSub.remove();
+  }, [sincronizarDesdeStorage]);
+
   useFocusEffect(
     useCallback(() => {
       cargarMisListas();
-    }, [])
+      sincronizarDesdeStorage();
+    }, [sincronizarDesdeStorage])
   );
 
   const loginGoogle = async () => {
@@ -829,11 +873,21 @@ export default function Sesion() {
               Conectá tu cuenta de YouTube directamente para ver y reproducir todas tus listas guardadas.
             </Text>
             <Pressable
-              style={[s.googleBtn, { backgroundColor: '#FF0000', marginBottom: 6 }]}
+              style={[s.googleBtn, { backgroundColor: '#FF0000', marginBottom: 6 }, vinculandoYT && { opacity: 0.7 }]}
               onPress={conectarYouTubeDirecto}
+              disabled={vinculandoYT}
             >
-              <Text style={{ color: '#fff', fontSize: 18, fontWeight: '900' }}>▶</Text>
-              <Text style={{ color: '#fff', fontSize: 15, fontWeight: '700' }}>Vincular cuenta de YouTube</Text>
+              {vinculandoYT ? (
+                <>
+                  <ActivityIndicator color="#fff" size="small" />
+                  <Text style={{ color: '#fff', fontSize: 15, fontWeight: '700' }}>Preparando conexión…</Text>
+                </>
+              ) : (
+                <>
+                  <Text style={{ color: '#fff', fontSize: 18, fontWeight: '900' }}>▶</Text>
+                  <Text style={{ color: '#fff', fontSize: 15, fontWeight: '700' }}>Vincular cuenta de YouTube</Text>
+                </>
+              )}
             </Pressable>
           </View>
         ) : cargandoYT ? (

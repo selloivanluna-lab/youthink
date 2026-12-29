@@ -1,4 +1,6 @@
+import { Platform } from 'react-native';
 import { API_URL, QP_TOKEN } from '../config';
+import { directInnerTubeSearch, getCachedSearch, setCachedSearch } from './directSearch';
 
 export type YtResult = {
   id: string;
@@ -135,16 +137,90 @@ export type CrewTrack = {
 export const api = {
   health: () => getJson<{ ok: boolean; ytdlp: boolean; ffmpeg: boolean; deno: boolean }>('/api/health', 8000),
 
-  search: (q: string, n = 20, type: 'all' | 'videos' | 'songs' | 'playlists' = 'all', ct?: string | null, signal?: AbortSignal) =>
-    withRetry(() =>
-      getJson<YtSearchResponse>(
-        `/api/ytsearch?q=${encodeURIComponent(q)}&n=${n}&type=${encodeURIComponent(type)}${
-          ct ? `&ct=${encodeURIComponent(ct)}` : ''
-        }`,
-        22000,
-        signal
-      ), 2, 1500
-    ),
+  // Precalienta el backend de Render en frío (usado antes de OAuth / al abrir la app)
+  // para evitar la pantalla "Application loading..." al volver de Google.
+  wakeBackend: async (waitReady = false, maxWaitMs = 22000): Promise<boolean> => {
+    const deadline = Date.now() + maxWaitMs;
+    const tries = waitReady ? 4 : 1;
+    for (let i = 0; i < tries; i++) {
+      const remaining = deadline - Date.now();
+      if (remaining <= 500) break;
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), Math.min(8000, remaining));
+      try {
+        const r = await fetch(`${API_URL}/api/health`, { cache: 'no-store', signal: ctrl.signal });
+        if (r.ok) {
+          const data = await r.json().catch(() => null);
+          if (data?.ok) return true;
+        }
+      } catch (_) {
+      } finally {
+        clearTimeout(timer);
+      }
+      if (!waitReady || i === tries - 1) break;
+      await new Promise((res) => setTimeout(res, 1200));
+    }
+    return false;
+  },
+
+  search: async (
+    q: string,
+    n = 20,
+    type: 'all' | 'videos' | 'songs' | 'playlists' = 'all',
+    ct?: string | null,
+    signal?: AbortSignal,
+    onPartial?: (partial: YtSearchResponse) => void
+  ): Promise<YtSearchResponse> => {
+    const cached = getCachedSearch(q, n, type, ct);
+    if (cached) return cached;
+
+    const qs = `/api/ytsearch?q=${encodeURIComponent(q)}&n=${n}&type=${encodeURIComponent(type)}${
+      ct ? `&ct=${encodeURIComponent(ct)}` : ''
+    }`;
+
+    // En Android/iOS nativo: consultamos YouTube InnerTube directo desde el teléfono
+    // (~0.4-1.2s, sin despertar ni pasar por Render ni Python).
+    if (Platform.OS !== 'web') {
+      try {
+        const direct = await directInnerTubeSearch(q, n, type, ct, signal, onPartial);
+        if (direct?.results?.length > 0 || ct) return direct;
+      } catch (e: any) {
+        if (signal?.aborted) throw e;
+      }
+    }
+
+    // Fallback (y camino principal en Web donde CORS bloquea youtube.com):
+    // primero serverless rápido en Vercel (~400ms, sin cold-start) y último recurso Render.
+    const vercelBase =
+      Platform.OS === 'web' && typeof window !== 'undefined' && window.location?.origin
+        ? window.location.origin
+        : 'https://youthink.quepensabas.mov';
+    try {
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 8000);
+      const onAbort = () => ctrl.abort();
+      signal?.addEventListener('abort', onAbort);
+      try {
+        const r = await fetch(vercelBase + qs, { cache: 'no-store', signal: ctrl.signal });
+        if (r.ok) {
+          const data = (await r.json().catch(() => null)) as YtSearchResponse | null;
+          if (data?.results && (data.results.length > 0 || ct)) {
+            setCachedSearch(q, n, type, ct, data);
+            return data;
+          }
+        }
+      } finally {
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', onAbort);
+      }
+    } catch (e: any) {
+      if (signal?.aborted) throw friendlyNetError(e, true);
+    }
+
+    const renderRes = await withRetry(() => getJson<YtSearchResponse>(qs, 20000, signal), 2, 1200);
+    if (renderRes?.results?.length) setCachedSearch(q, n, type, ct, renderRes);
+    return renderRes;
+  },
 
   // preview necesita yt-dlp + ffmpeg — puede demorar en servidor cloud.
   // Presupuesto corto: si el backend está bloqueado por YouTube, mejor fallar

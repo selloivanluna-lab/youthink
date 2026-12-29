@@ -2266,7 +2266,20 @@ async function buscar(tipo?: 'all' | 'videos' | 'songs' | 'playlists', mas = fal
     }
     setError(null);
     try {
-      const data = await api.search(q, mas ? 20 : 30, t, mas ? nextPage : null, ctrl.signal);
+      const data = await api.search(
+        q,
+        mas ? 20 : 30,
+        t,
+        mas ? nextPage : null,
+        ctrl.signal,
+        mas
+          ? undefined
+          : (partial) => {
+              if (reqId !== searchReqRef.current || !partial?.results?.length) return;
+              setResults(partial.results);
+              setLoading(false);
+            }
+      );
       if (reqId !== searchReqRef.current) return;
       const nuevos = data.results || [];
       if (mas) {
